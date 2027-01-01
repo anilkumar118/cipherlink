@@ -28,9 +28,11 @@ try:
 except ImportError:
     sys.exit("A package is missing. Run:  python -m pip install -r requirements.txt")
 
+import applock
 import core
 import discovery
 import identity
+import lockscreen
 import vault
 import weblink
 import webshare
@@ -1382,6 +1384,10 @@ class App:
             ctk.CTkSwitch(body, text=text, variable=variable, command=command,
                           progress_color=ACCENT, text_color=TEXT, font=font(13)).pack(
                 anchor="w", pady=4)
+        self.app_password = ctk.BooleanVar(value=applock.state() == "on")
+        ctk.CTkSwitch(body, text="Password to open the app", variable=self.app_password,
+                      command=self._app_password_changed, progress_color=ACCENT,
+                      text_color=TEXT, font=font(13)).pack(anchor="w", pady=4)
 
         outer, body = card(page)
         outer.grid(row=2, column=0, columnspan=2, sticky="ew", padx=6, pady=6)
@@ -1423,6 +1429,33 @@ class App:
         if messagebox.askyesno("Forget devices", "Forget all remembered devices?"):
             self.trust.forget_all()
             self._render_devices()
+
+    def _app_password_changed(self):
+        turning_on = self.app_password.get()
+        self.app_password.set(not turning_on)  # stays as it was until the form succeeds
+        window = ctk.CTkToplevel(self.root, fg_color=PAGE)
+        window.title("App password")
+        window.geometry("420x360")
+        window.transient(self.root)
+
+        def done(changed):
+            window.destroy()
+            self.app_password.set(applock.state() == "on")
+            if changed:
+                self.effects.toast("App password is on" if turning_on else "App password is off")
+
+        lockscreen.PasswordForm(window, "create" if turning_on else "remove", done)
+        window.protocol("WM_DELETE_WINDOW", lambda: done(False))
+
+        def bring_forward():
+            try:
+                window.grab_set()
+                window.lift()
+                window.focus_force()
+            except tk.TclError:
+                pass
+
+        window.after(200, bring_forward)
 
     def _lock_for_new_files(self):
         """The lock password if locking is on, None if it is off."""
@@ -1793,7 +1826,7 @@ def saved_settings():
 def main():
     ctk.set_appearance_mode(saved_settings()["theme"])
     root = ctk.CTk()
-    App(root)
+    lockscreen.gate(root, lambda: App(root))
     root.mainloop()
 
 

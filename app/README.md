@@ -49,6 +49,16 @@ Security page).
 Files are saved to `Downloads/0xCipherLink` unless you pick another folder.
 On Windows, allow Python through the firewall on **private** networks when asked.
 
+## App password
+
+The first time the app opens it offers to set a password. After that it is asked on every
+start. Turn it on or off on the Security page (to change it, turn it off and on again).
+
+It keeps somebody who sits down at your computer out of the app. It does not stop somebody
+who can use your Windows account freely, and it does not cover `cli.py` or `app_classic.py`.
+Lock Windows (Win+L) when you leave. Forgot it? Delete `app_lock.json` in the `.0xcipherlink`
+folder in your user folder.
+
 ## Send by link (uses your website)
 
 First put your own website online (see `../website/SETUP.txt`).
@@ -161,7 +171,7 @@ Command line:
 
 ## Tests
 
-    python -m unittest -v test_cipherlink test_webshare test_security
+    python -m unittest -v test_cipherlink test_webshare test_security test_applock
 
 History is kept in `.0xcipherlink_history.jsonl`, and keys, known devices and receipts in
 `.0xcipherlink`, both in your home folder.
