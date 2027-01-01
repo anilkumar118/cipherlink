@@ -1,0 +1,95 @@
+# Tests the program and builds the Windows .exe on GitHub's own computers, so that anyone can
+# see the download was made from this code and nothing else.
+#
+# To publish a new version: "Actions" tab, "Build", "Run workflow", type a number like 1.1.0.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/**", ".github/workflows/build.yml"]
+  pull_request:
+    paths: ["app/**", ".github/workflows/build.yml"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New release number, such as 1.1.0 (empty: only test and build)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write       # to sign the "built from this code" statement
+      attestations: write
+    env:
+      VERSION: ${{ inputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: app
+    steps:
+      # Each action is pinned to one exact version, so it cannot change underneath us.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the release number
+        if: env.VERSION != ''
+        run: |
+          if ($env:VERSION -notmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$') { throw "Write the release number like 1.1.0" }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+      - name: Install the fixed library versions
+        run: python -m pip install --require-hashes -r requirements-build.txt
+      - name: Test
+        run: python -m unittest -v test_cipherlink test_webshare test_security test_applock
+      - name: Build the program
+        run: |
+          $base = python -c "import sys; print(sys.base_prefix)"
+          # Python 3.15 keeps python3t.dll, which the program needs, in a folder of its own.
+          $dll = Get-ChildItem $base -Recurse -Filter python3t.dll | Select-Object -First 1
+          if ($dll) { $env:PATH = "$($dll.DirectoryName);$env:PATH" }
+          python -m PyInstaller --clean --noconfirm --onefile --windowed --name 0xCipherLink --hidden-import qrcode --hidden-import spake2 --collect-all customtkinter app.py
+          if ($LASTEXITCODE) { throw "The build failed" }
+          $inside = python -m PyInstaller.utils.cliutils.archive_viewer -l -b dist\0xCipherLink.exe
+          if (-not ($inside -match "python3t.dll")) { throw "python3t.dll is missing: the program would not start" }
+          $hash = (Get-FileHash dist\0xCipherLink.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  0xCipherLink.exe" | Out-File -Encoding ascii dist\0xCipherLink.exe.sha256.txt
+      - name: Build the Microsoft Store package (only if store/identity.json is filled in)
+        run: ./store/pack.ps1
+      - name: Record that these files were built from this code
+        if: env.VERSION != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: app/dist/0xCipherLink.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CipherLink-windows
+          path: app/dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: inputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # only this job may publish; it runs none of the code
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: CipherLink-windows
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "v$VERSION" dist/0xCipherLink.exe dist/0xCipherLink.exe.sha256.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "0xCipherLink $VERSION" \
+            --notes "Built by GitHub from this code. To check a download: gh attestation verify 0xCipherLink.exe --repo $GITHUB_REPOSITORY"
