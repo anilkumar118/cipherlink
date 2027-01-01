@@ -68,8 +68,7 @@ def load_certificate(folder, ips):
         key = serialization.load_pem_private_key(key_pem, None)
         names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName)
         known = [str(ip) for ip in names.value.get_values_for_type(x509.IPAddress)]
-        expires = datetime.datetime.strptime(
-            (folder / "phone-expires.txt").read_text(), "%Y-%m-%d").date()
+        expires = datetime.date.fromisoformat((folder / "phone-expires.txt").read_text().strip())
         matches = certificate.public_key().public_numbers() == key.public_key().public_numbers()
         if matches and set(ips) <= set(known) and expires > datetime.date.today():
             if winsafe.WINDOWS and not sealed:  # protect a key saved by an older version
@@ -413,9 +412,26 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, status, data, extra=()):
         self._send(status, json.dumps(data).encode("utf-8"), extra=extra)
 
+    _unread = True  # whether this request's body is still waiting to be read
+
     def _refuse(self, status, message):
-        self.close_connection = True  # the request body has not been read
+        self.close_connection = True
+        self._drain()
         self._json(status, {"error": message})
+
+    def _drain(self, limit=1024 * 1024):
+        """Reads and throws away a refused request's body, up to a limit. Closing with
+        it unread makes Windows drop the line before the browser sees the reason."""
+        length = self.headers.get("Content-Length", "")
+        if not self._unread or self.headers.get("Transfer-Encoding") or not length.isdigit():
+            return
+        self._unread = False
+        left = min(int(length), limit)
+        while left:
+            data = self.rfile.read(min(left, 65536))
+            if not data:
+                break
+            left -= len(data)
 
     def _authorised(self):
         jar = cookies.SimpleCookie()
@@ -431,6 +447,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._refuse(413, "Request too large or malformed")
             return None
         data = self.rfile.read(int(length))
+        self._unread = False
         if len(data) != int(length):
             self.close_connection = True
             return None
@@ -460,6 +477,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._change()
 
     def _change(self):
+        self._unread = True
         # a custom header means other websites cannot make the browser send this
         if self.headers.get("X-CipherLink") != "1":
             return self._refuse(403, "Forbidden")

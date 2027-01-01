@@ -1,8 +1,9 @@
 0xCipherLink website
 ====================
 
-Files are locked in the sender's browser, kept on Cloudflare's free plan, and then
-delete themselves. Your own computer can be off.
+Files are locked in the sender's browser. Then either a locked copy is kept on
+Cloudflare's free plan and deletes itself (your own computer can be off), or the files
+go straight from one browser to the other and are not stored at all.
 
 The desktop app is in the "app" folder.
 
@@ -15,6 +16,20 @@ Your FILES binding and UPLOAD_CODE stay as they are.
    (Do not double-click it.) Press Ctrl+A, then Ctrl+C.
 3. Click inside Cloudflare's editor, press Ctrl+A, then Ctrl+V.
 4. Press "Deploy". Reload your website.
+
+
+TURN ON DIRECT SENDING AND FINGERPRINT SIGN-IN (one time)
+Both need a small free database. Without it, everything else works as before.
+Button names on Cloudflare can change a little.
+
+1. On Cloudflare, left menu: "Storage & Databases", then "D1 SQL Database".
+2. Press "Create Database". Name: cipherlink-db     Press "Create".
+3. Open your worker, then "Bindings", "Add binding", "D1 database", "Add binding".
+4. Variable name: DB        (capital letters)
+   D1 database:   cipherlink-db
+   Press "Add Binding" (or "Deploy").
+5. Reload your website and sign in. You now see "Send directly".
+   The website makes its own tables. There is nothing else to set up.
 
 
 TURN ON TWO-STEP LOGIN (important)
@@ -42,6 +57,8 @@ Button names on Cloudflare can change a little.
    Value:         your own long code, 12 characters or more
    Press "Deploy".
 7. Your website address is shown on the worker page. It ends with .workers.dev
+8. For direct sending and fingerprint sign-in, do the steps above ("TURN ON DIRECT
+   SENDING").
 
 
 USE IT LIKE AN APP ON A PHONE
@@ -64,7 +81,15 @@ In the desktop app they type  email:password  in the "Upload code" box.
 The website never sends an e-mail. The address is only the sign-in name.
 
 
-SEND
+FINGERPRINT, FACE OR PIN SIGN-IN (needs the DB database)
+1. Sign in once with your email and password.
+2. Open "Fingerprint, face or PIN sign-in" and press "Set it up on this device".
+3. Next time, press "Use fingerprint, face or PIN".
+Set it up only on your own phone or computer. "Turn it off everywhere" removes it
+from all your devices. Changing your password also turns it off.
+
+
+SEND (leave a copy)
 Choose files, pick "Delete after", add a password if you like
 and press "Lock and send". You see the percentage and the time left.
 Copy the link and give it to the other person.
@@ -78,6 +103,16 @@ Tell them the password a different way.
 To delete a link later: open your website, sign in, open
 "Delete a link you sent earlier", paste the link and press the button.
 
+SEND DIRECTLY (needs the DB database)
+For big files. No 100 MB limit, and nothing is stored.
+1. Choose "Send directly", then choose files. Add a password if you like.
+2. Press "Make a direct link" and send the link to the other person.
+3. Keep your page open and your screen on until they have the files.
+The link works once and waits up to 1 hour. Each side can see the other's network
+(IP) address. Some networks (some offices, colleges and mobile networks) block a
+direct connection. If so, use "Leave a copy". For very big files, the receiver
+should use Chrome or Edge on a computer.
+
 RECEIVE
 Open the link in Chrome or your normal browser, press "Show files", then
 "Download". Save every file before closing the page.
@@ -90,7 +125,9 @@ A different browser or computer has a different code. Clearing the browser's
 data makes a new one.
 
 LIMITS (free plan)
-- 100 MB in one send, up to 100 files.
+- Leave a copy: 100 MB in one send, up to 100 files.
+- Send directly: no size limit from the website. Your connection and the receiver's
+  device set the limit.
 - 1 GB stored at the same time (about ten full-size sends).
 - About 60 full-size sends in one day.
 

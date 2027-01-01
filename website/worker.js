@@ -6,6 +6,8 @@
 // The Worker needs two things in its settings:
 //   a KV namespace binding called  FILES
 //   a Secret called                UPLOAD_CODE   (12 characters or more)
+// and, for direct sending and fingerprint sign-in, one more (see SETUP.txt):
+//   a D1 database binding called   DB
 //
 // Sending needs a sign-in with e-mail and password. The owner types any e-mail address and
 // the upload code. To let somebody else send, add a Secret called USER_theirname holding
@@ -71,16 +73,8 @@ function caller(request) {
   return parts.slice(0, 4).map(part => parseInt(part, 16).toString(16)).join(":");
 }
 
-// "given" is the upload code itself (the desktop app) or "email:password" (the sign-in).
-// Returns "yes", "no", or "short" for a right password that is too short to be allowed.
-async function judge(given, env) {
-  const code = await sha256(env.UPLOAD_CODE);
-  if (same(await sha256(given), code)) return "yes";
-  const colon = given.indexOf(":");
-  const email = given.slice(0, Math.max(colon, 0)).trim().toLowerCase();
-  if (!email.includes("@")) return "no";
-  const password = await sha256(given.slice(colon + 1));
-  if (same(password, code)) return "yes";   // the owner
+// The password of the extra account with this e-mail, or "".
+function friendPassword(email, env) {
   let wanted = "";
   for (const key of Object.keys(env)) {
     if (!key.toUpperCase().startsWith("USER_") || typeof env[key] !== "string") continue;
@@ -88,24 +82,45 @@ async function judge(given, env) {
     if (at > 0 && env[key].slice(0, at).trim().toLowerCase() === email)
       wanted = env[key].slice(at + 1).trim();
   }
-  // compared even when there is no such e-mail, so both answers take as long
-  const right = same(password, await sha256(wanted || crypto.randomUUID()));
-  if (!right || !wanted) return "no";
-  return wanted.length >= MIN_PASSWORD ? "yes" : "short";
+  return wanted;
 }
 
-// Returns 200 (right), 403 (wrong), 429 (blocked for a while) or 503 (password too short).
+// "given" is the upload code itself (the desktop app) or "email:password" (the sign-in).
+// The verdict is "yes", "no", "short" for a right password that is too short to be allowed,
+// or "old" for a fingerprint pass that has run out.
+async function identify(given, env) {
+  const code = await sha256(env.UPLOAD_CODE);
+  if (same(await sha256(given), code)) return {verdict: "yes"};
+  const colon = given.indexOf(":");
+  const email = given.slice(0, Math.max(colon, 0)).trim().toLowerCase();
+  if (!email.includes("@")) return {verdict: "no"};
+  const typed = given.slice(colon + 1);
+  if (env.DB && typed.startsWith(SESSION)) {
+    const passed = await checkPass(email, typed, env);
+    if (passed.verdict !== "no") return passed;
+  }
+  const password = await sha256(typed);
+  if (same(password, code)) return {verdict: "yes", email, secret: env.UPLOAD_CODE};   // the owner
+  const wanted = friendPassword(email, env);
+  // compared even when there is no such e-mail, so both answers take as long
+  const right = same(password, await sha256(wanted || crypto.randomUUID()));
+  if (!right || !wanted) return {verdict: "no"};
+  return {verdict: wanted.length >= MIN_PASSWORD ? "yes" : "short", email, secret: wanted};
+}
+
+// The status is 200 (right), 403 (wrong), 429 (blocked for a while) or 503 (password too short).
 async function checkCode(request, env) {
   // No code at all is not a guess. (Other websites cannot send this header from your
   // browser, so they cannot get you blocked.)
-  if (!request.headers.has("X-Upload-Code")) return 403;
+  if (!request.headers.has("X-Upload-Code")) return {status: 403};
   const address = caller(request);
   const mark = "block/" + Array.from(await sha256(address), b => b.toString(16)).join("");
   const marked = await env.FILES.get(mark);
 
   let given = "";
   try { given = decodeURIComponent(request.headers.get("X-Upload-Code") || ""); } catch (e) {}
-  const verdict = await judge(given, env);
+  const who = await identify(given, env);
+  const verdict = who.verdict;
 
   // Nothing waits between here and the answer, so guesses sent all at once are
   // judged one by one. Once blocked, right and wrong codes get the same answer.
@@ -115,10 +130,11 @@ async function checkCode(request, env) {
     entry = {count: 0, until: 0};
     tries.set(address, entry);
   }
-  if (marked || entry.count >= MAX_TRIES) return 429;
+  if (marked || entry.count >= MAX_TRIES) return {status: 429};
+  if (verdict === "old") return {status: 403};   // run out, which is not a guess
   if (verdict !== "no") {
     entry.count = 0;
-    return verdict === "yes" ? 200 : 503;
+    return {status: verdict === "yes" ? 200 : 503, who};
   }
   entry.count++;
   if (entry.count >= MAX_TRIES) {
@@ -128,7 +144,278 @@ async function checkCode(request, env) {
     }
   }
   await new Promise(done => setTimeout(done, 1000));
-  return 403;
+  return {status: 403};
+}
+
+// ------------------------------------------- the database: direct sending, fingerprint sign-in
+// Both are off until a D1 database is connected under the name DB. Files never go in it.
+
+const SESSION = "~s1.";                    // starts the pass given after a fingerprint sign-in
+const SESSION_SECONDS = 12 * 3600;
+const ROOM_SECONDS = 3600;                 // how long a direct link waits
+const CHALLENGE_SECONDS = 5 * 60;
+const MAX_KEYS = 20;                       // fingerprint sign-ins for one e-mail
+const MAX_ROOMS = 200;
+
+const bytesOf = text => new TextEncoder().encode(text);
+const textOf = bytes => new TextDecoder().decode(bytes);
+const b64 = bytes => btoa(String.fromCharCode(...bytes))
+  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64 = text => Uint8Array.from(atob(String(text).replace(/-/g, "+").replace(/_/g, "/")),
+  c => c.charCodeAt(0));
+const seconds = () => Math.floor(Date.now() / 1000);
+
+let made = false, serverKey = null;
+
+async function database(env) {
+  if (!made) {
+    const make = sql => env.DB.prepare("CREATE TABLE IF NOT EXISTS " + sql);
+    await env.DB.batch([
+      make("secret (name TEXT PRIMARY KEY, value TEXT NOT NULL)"),
+      make("rooms (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, info TEXT NOT NULL, " +
+        "offer TEXT, n INTEGER NOT NULL DEFAULT 0, answer TEXT)"),
+      make("passkeys (id TEXT PRIMARY KEY, email TEXT NOT NULL, key TEXT NOT NULL, " +
+        "alg INTEGER NOT NULL, count INTEGER NOT NULL, proof TEXT NOT NULL)"),
+      make("used (value TEXT PRIMARY KEY, expires INTEGER NOT NULL)"),
+    ]);
+    made = true;
+  }
+  return env.DB;
+}
+
+async function hmac(key, data) {
+  const ready = await crypto.subtle.importKey("raw", key, {name: "HMAC", hash: "SHA-256"},
+    false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", ready, bytesOf(data)));
+}
+
+// A mark only this website can make. Its key is random, kept in the database and mixed with
+// the upload code: nobody can use a mark to guess the code, and a new code cancels them all.
+async function mark(env, ...parts) {
+  if (!serverKey) {
+    const db = await database(env);
+    await db.prepare("INSERT OR IGNORE INTO secret (name, value) VALUES ('key', ?)")
+      .bind(b64(crypto.getRandomValues(new Uint8Array(32)))).run();
+    serverKey = unb64((await db.prepare("SELECT value FROM secret WHERE name = 'key'").first()).value);
+  }
+  return b64(await hmac(await hmac(serverKey, env.UPLOAD_CODE), JSON.stringify(parts)));
+}
+
+const matches = (a, b) => same(bytesOf(String(a)), bytesOf(String(b)));
+
+// Is this account still there, with the same password?
+async function current(email, proof, env) {
+  const friend = friendPassword(email, env);
+  for (const secret of [env.UPLOAD_CODE, friend.length >= MIN_PASSWORD ? friend : ""])
+    if (secret && matches(await mark(env, "proof", email, secret), proof)) return true;
+  return false;
+}
+
+// The pass a fingerprint sign-in gets: used like a password, for some hours.
+async function checkPass(email, pass, env) {
+  const [, data, seal] = pass.split(".");
+  if (!data || !seal || !matches(await mark(env, "session", data), seal)) return {verdict: "no"};
+  const {e, x, p} = JSON.parse(textOf(unb64(data)));
+  if (e !== email) return {verdict: "no"};
+  if (x <= seconds() || !await current(e, p, env)) return {verdict: "old"};
+  return {verdict: "yes", email: e, proof: p};
+}
+
+async function body(request, limit) {
+  if (Number(request.headers.get("Content-Length")) > limit) return null;
+  const data = await request.arrayBuffer();
+  if (!data.byteLength || data.byteLength > limit) return null;
+  try { return JSON.parse(textOf(data)); } catch (error) { return null; }
+}
+
+const noDatabase = () => fail(503, "This is not set up: connect a D1 database under the name DB.");
+const noRoom = () => fail(404, "The sender is not waiting any more. Ask for a new link.");
+
+// ------------------------------------- direct sending: the two browsers find each other here
+// Everything kept here is locked with the key in the link, which this server never sees.
+
+// For the person receiving (no sign-in).
+async function directOpen(request, env, url, room, part) {
+  const db = await database(env), method = request.method, now = seconds();
+  if (method === "GET" && part === undefined) {
+    const row = await db.prepare("SELECT info FROM rooms WHERE id = ? AND expires > ?")
+      .bind(room, now).first();
+    return row ? json(200, {info: row.info}) : noRoom();
+  }
+  if (method === "POST" && part === "offer") {
+    const sent = await body(request, 20000);
+    if (!sent || typeof sent.data !== "string") return fail(400, "Invalid request");
+    const row = await db.prepare("UPDATE rooms SET offer = ?, n = n + 1, answer = NULL " +
+      "WHERE id = ? AND expires > ? RETURNING n").bind(sent.data, room, now).first();
+    return row ? json(200, {n: row.n}) : noRoom();
+  }
+  if (method === "GET" && part === "answer") {
+    const row = await db.prepare("SELECT n, answer FROM rooms WHERE id = ? AND expires > ?")
+      .bind(room, now).first();
+    if (!row) return noRoom();
+    return json(200, {data: String(row.n) === url.searchParams.get("n") ? row.answer : null});
+  }
+  return null;
+}
+
+// For the person sending (signed in).
+async function directOwn(request, env, room, part) {
+  const db = await database(env), method = request.method, now = seconds();
+  if (method === "POST" && !room) {
+    const sent = await body(request, 100000);
+    if (!sent || !ID.test(sent.room) || typeof sent.info !== "string")
+      return fail(400, "Invalid request");
+    await db.prepare("DELETE FROM rooms WHERE expires <= ?").bind(now).run();
+    const count = await db.prepare("SELECT COUNT(*) AS n FROM rooms").first();
+    if (count.n >= MAX_ROOMS) return fail(507, "Too many links are waiting. Try again later.");
+    const done = await db.prepare("INSERT OR IGNORE INTO rooms (id, expires, info) VALUES (?, ?, ?)")
+      .bind(sent.room, now + ROOM_SECONDS, sent.info).run();
+    return done.meta.changes ? json(200, {ok: true}) : fail(409, "Please try again.");
+  }
+  if (!ID.test(room || "")) return fail(404, "Not found");
+  if (method === "GET" && part === "offer") {
+    const row = await db.prepare("SELECT n, offer FROM rooms WHERE id = ? AND expires > ?")
+      .bind(room, now).first();
+    return row ? json(200, {n: row.n, data: row.offer}) : fail(404, "This link has expired.");
+  }
+  if (method === "POST" && part === "answer") {
+    const sent = await body(request, 20000);
+    if (!sent || typeof sent.data !== "string" || !Number.isInteger(sent.n))
+      return fail(400, "Invalid request");
+    await db.prepare("UPDATE rooms SET answer = ? WHERE id = ? AND n = ?")
+      .bind(sent.data, room, sent.n).run();
+    return json(200, {ok: true});
+  }
+  if (method === "DELETE" && part === undefined) {
+    await db.prepare("DELETE FROM rooms WHERE id = ?").bind(room).run();
+    return json(200, {ok: true});
+  }
+  return fail(404, "Not found");
+}
+
+// ------------------------------------------------------- fingerprint, face or PIN sign-in
+// The device keeps a private key and unlocks it with your finger, face or PIN. This server
+// keeps only the public half. The finger or face itself never leaves the device.
+
+const ALGORITHMS = {
+  "-7": [{name: "ECDSA", namedCurve: "P-256"}, {name: "ECDSA", hash: "SHA-256"}],
+  "-257": [{name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"}, {name: "RSASSA-PKCS1-v1_5"}],
+};
+
+const publicKey = (spki, alg) =>
+  crypto.subtle.importKey("spki", spki, ALGORITHMS[alg][0], false, ["verify"]);
+
+// A new question for the device to sign, good for a few minutes.
+async function question(env, purpose) {
+  const text = b64(crypto.getRandomValues(new Uint8Array(16))) + "." + (seconds() + CHALLENGE_SECONDS);
+  return text + "." + await mark(env, "question", purpose, text);
+}
+
+// The checks that signing up and signing in share. Returns null if anything is off.
+async function checkDevice(env, url, sent, type, purpose) {
+  const clientData = unb64(sent.clientData), authData = unb64(sent.authData);
+  const client = JSON.parse(textOf(clientData));
+  if (client.type !== type || client.origin !== url.origin || client.crossOrigin) return null;
+  const asked = textOf(unb64(client.challenge));
+  const [random, expires, seal] = asked.split(".");
+  if (!seal || !matches(await mark(env, "question", purpose, random + "." + expires), seal))
+    return null;
+  if (Number(expires) <= seconds() || authData.length < 37) return null;
+  if (!same(authData.slice(0, 32), await sha256(url.hostname))) return null;
+  if ((authData[32] & 5) !== 5) return null;   // the person was there, and the device checked them
+  const count = new DataView(authData.buffer).getUint32(33);
+  return {clientData, authData, asked, expires: Number(expires), count};
+}
+
+// Each question is answered once only.
+async function useUp(db, checked) {
+  await db.prepare("DELETE FROM used WHERE expires <= ?").bind(seconds()).run();
+  const done = await db.prepare("INSERT OR IGNORE INTO used (value, expires) VALUES (?, ?)")
+    .bind(checked.asked, checked.expires).run();
+  return done.meta.changes === 1;
+}
+
+// Turns the signature a device makes (DER) into the form the browser library checks.
+function rawSignature(der) {
+  const out = new Uint8Array(64);
+  let at = der[1] & 0x80 ? 2 + (der[1] & 0x7f) : 2;
+  for (const half of [0, 32]) {
+    if (der[at] !== 2) return out;
+    let number = der.slice(at + 2, at + 2 + der[at + 1]);
+    while (number.length > 32 && number[0] === 0) number = number.slice(1);
+    if (number.length > 32) return out;
+    out.set(number, half + 32 - number.length);
+    at += 2 + der[at + 1];
+  }
+  return out;
+}
+
+const refuseKey = () => fail(403, "That did not work. Sign in with your password.");
+
+async function keyLogin(request, env, url) {
+  const sent = await body(request, 10000);
+  if (!sent) return refuseKey();
+  try {
+    const db = await database(env);
+    const checked = await checkDevice(env, url, sent, "webauthn.get", "get");
+    if (!checked) return refuseKey();
+    const row = await db.prepare("SELECT * FROM passkeys WHERE id = ?").bind(String(sent.id)).first();
+    if (!row) return fail(403, "This fingerprint sign-in was turned off. Sign in with your password.");
+    if (!await current(row.email, row.proof, env)) {
+      await db.prepare("DELETE FROM passkeys WHERE id = ?").bind(row.id).run();
+      return fail(403, "The password has changed. Sign in with the new one and set it up again.");
+    }
+    const signed = new Uint8Array([...checked.authData, ...await sha256(checked.clientData)]);
+    let signature = unb64(sent.signature);
+    if (row.alg === -7) signature = rawSignature(signature);
+    const right = await crypto.subtle.verify(ALGORITHMS[row.alg][1],
+      await publicKey(unb64(row.key), row.alg), signature, signed);
+    if (!right) return refuseKey();
+    // a counter that goes backwards means the key was copied
+    if ((checked.count || row.count) && checked.count <= row.count) return refuseKey();
+    if (!await useUp(db, checked)) return refuseKey();
+    await db.prepare("UPDATE passkeys SET count = ? WHERE id = ?").bind(checked.count, row.id).run();
+    const data = b64(bytesOf(JSON.stringify(
+      {e: row.email, x: seconds() + SESSION_SECONDS, p: row.proof})));
+    return json(200, {email: row.email,
+      pass: SESSION + data + "." + await mark(env, "session", data)});
+  } catch (error) {
+    return refuseKey();
+  }
+}
+
+// Setting it up, or turning it off, needs a sign-in first.
+async function keyOwn(request, env, url, step, who) {
+  if (!who.email) return fail(400, "Sign in with your e-mail first.");
+  const db = await database(env), email = who.email;
+  if (request.method === "DELETE" && !step) {
+    await db.prepare("DELETE FROM passkeys WHERE email = ?").bind(email).run();
+    return json(200, {ok: true});
+  }
+  if (request.method !== "POST") return fail(404, "Not found");
+  if (step === "options")
+    return json(200, {challenge: await question(env, "create " + email), email});
+  if (step !== "register") return fail(404, "Not found");
+  const sent = await body(request, 10000);
+  if (!sent || !ALGORITHMS[sent.alg]) return fail(400, "This device cannot be used.");
+  try {
+    const checked = await checkDevice(env, url, sent, "webauthn.create", "create " + email);
+    if (!checked || !(checked.authData[32] & 0x40)) return fail(400, "That did not work. Try again.");
+    const length = (checked.authData[53] << 8) | checked.authData[54];
+    const id = b64(checked.authData.slice(55, 55 + length));
+    if (!length || id !== sent.id) return fail(400, "That did not work. Try again.");
+    await publicKey(unb64(sent.publicKey), sent.alg);   // refuses anything that is not a key
+    const count = await db.prepare("SELECT COUNT(*) AS n FROM passkeys WHERE email = ?")
+      .bind(email).first();
+    if (count.n >= MAX_KEYS) return fail(400, "Too many devices. Turn it off everywhere first.");
+    if (!await useUp(db, checked)) return fail(400, "That did not work. Try again.");
+    const proof = who.proof || await mark(env, "proof", email, who.secret);
+    await db.prepare("INSERT OR REPLACE INTO passkeys (id, email, key, alg, count, proof) " +
+      "VALUES (?, ?, ?, ?, ?, ?)").bind(id, email, sent.publicKey, sent.alg, checked.count, proof).run();
+    return json(200, {ok: true});
+  } catch (error) {
+    return fail(400, "That did not work. Try again.");
+  }
 }
 
 // ------------------------------------------------------- the API
@@ -172,15 +459,35 @@ async function api(request, env, url) {
     return json(200, {ok: true});
   }
 
-  // Everything below changes what is stored, so it needs the upload code.
+  if (method === "GET" && kind === "features") return json(200, {database: !!env.DB});
   if (!env.UPLOAD_CODE || env.UPLOAD_CODE.length < MIN_CODE)
     return fail(503, "Setup is not finished: add a Secret called UPLOAD_CODE with 12 or more characters.");
-  const verdict = await checkCode(request, env);
+
+  // Open to the person receiving, and to somebody signing in with a fingerprint.
+  if (kind === "direct" && ID.test(id || "") && extra === undefined) {
+    if (!env.DB) return noDatabase();
+    const open = await directOpen(request, env, url, id, name);
+    if (open) return open;
+  }
+  if (kind === "passkey" && method === "POST" && (id === "challenge" || id === "login") && !name) {
+    if (!env.DB) return noDatabase();
+    return id === "login" ? keyLogin(request, env, url)
+      : json(200, {challenge: await question(env, "get")});
+  }
+
+  // Everything below changes what is stored, so it needs the upload code.
+  const {status: verdict, who} = await checkCode(request, env);
   if (verdict === 429) return fail(429, "Too many wrong codes. Wait 15 minutes and try again.");
   if (verdict === 503)
     return fail(503, "This account's password is too short. The owner must use 8 or more characters.");
   if (verdict !== 200) return fail(403, "Wrong upload code.");
   if (method === "POST" && kind === "signin") return json(200, {ok: true});
+  if (kind === "direct" || kind === "passkey") {
+    if (!env.DB) return noDatabase();
+    if (extra !== undefined) return fail(404, "Not found");
+    return kind === "direct" ? directOwn(request, env, id, name)
+      : name === undefined ? keyOwn(request, env, url, id, who) : fail(404, "Not found");
+  }
 
   const now = Math.floor(Date.now() / 1000);
   if (method === "POST" && kind === "start") {
@@ -398,17 +705,22 @@ const PAGE = `<!doctype html>
       <label>Password<input id="pass" type="password" autocomplete="current-password"></label>
       <button id="signInButton">Sign in</button>
     </form>
+    <button id="keySignIn" type="button" class="plain" hidden>Use fingerprint, face or PIN</button>
     <p id="loginStatus" role="alert"></p>
     <p class="note small">Accounts are made by the person who runs this website. There is no sign-up and no password reset by e-mail: ask them.</p>
   </section>
 
   <section id="send" class="card" hidden>
     <p class="account">Signed in as <b id="signedIn"></b> <button id="signOut" type="button">Sign out</button></p>
+    <fieldset id="modes" class="modes" aria-label="How to send" hidden>
+      <label><input id="modeStore" type="radio" name="mode" checked><span><b>Leave a copy</b><small>up to 100 MB, they can get it later</small></span></label>
+      <label><input id="modeDirect" type="radio" name="mode"><span><b>Send directly</b><small>any size, both online together</small></span></label>
+    </fieldset>
     <input id="picker" type="file" multiple>
-    <label id="drop" for="picker"><b>Choose files</b><small>or drop them here &middot; up to 100 MB</small></label>
+    <label id="drop" for="picker"><b>Choose files</b><small>or drop them here &middot; <span id="limit">up to 100 MB</span></small></label>
     <ul id="chosen"></ul>
     <div class="row">
-      <label>Delete after
+      <label id="keepBox">Delete after
         <select id="keep">
           <option value="3600">1 hour</option>
           <option value="86400" selected>1 day</option>
@@ -417,7 +729,7 @@ const PAGE = `<!doctype html>
       </label>
       <label>Password (optional)<input id="password" type="password" autocomplete="new-password"></label>
     </div>
-    <label class="check"><input id="once" type="checkbox" checked> Also delete after the first download</label>
+    <label id="onceBox" class="check"><input id="once" type="checkbox" checked> Also delete after the first download</label>
     <button id="sendButton">Lock and send</button>
     <p class="note small" id="mine"></p>
     <details>
@@ -425,6 +737,13 @@ const PAGE = `<!doctype html>
       <label>Paste the link<input id="oldLink" autocomplete="off"></label>
       <button id="oldDelete" class="plain">Delete it</button>
     </details>
+    <details id="keys" hidden>
+      <summary>Fingerprint, face or PIN sign-in</summary>
+      <p class="note small">Set it up only on your own phone or computer. Anyone who can unlock this device can then sign in.</p>
+      <button id="keySetUp" type="button" class="plain">Set it up on this device</button>
+      <button id="keyOff" type="button" class="plain">Turn it off everywhere</button>
+    </details>
+    <p id="noDatabase" class="note small" hidden>Direct sending and fingerprint sign-in are off. To turn them on, connect a D1 database called DB (see SETUP.txt).</p>
   </section>
 
   <section id="done" class="card" hidden>
@@ -439,6 +758,18 @@ const PAGE = `<!doctype html>
     </div>
   </section>
 
+  <section id="wait" class="card" hidden>
+    <h2>Send this link now</h2>
+    <p class="note">Keep this page open and your screen on until they have the files. The link works once.</p>
+    <input id="directLink" readonly aria-label="Link to share">
+    <p class="note small" id="mineDirect"></p>
+    <div class="row">
+      <button id="directCopy">Copy link</button>
+      <button id="directStop" class="plain">Cancel</button>
+    </div>
+    <p class="note small">Direct sending shows your network (IP) address to the other person, and theirs to you.</p>
+  </section>
+
   <section id="receive" class="card" hidden>
     <h2>Files for you</h2>
     <label id="passwordBox" hidden>Password<input id="secretWord" type="password"></label>
@@ -448,6 +779,7 @@ const PAGE = `<!doctype html>
     <p id="warning" class="box warn" hidden></p>
     <label id="sureBox" class="check" hidden><input id="sure" type="checkbox"> I was expecting this and trust the sender</label>
     <p id="onceNote" class="note" hidden>This link works once. Use your normal browser (such as Chrome), and save every file before you close this page.</p>
+    <p id="directNote" class="note" hidden>The sender must keep their page open. Keep this page open too. Direct sending shows your network (IP) address to them, and theirs to you.</p>
     <button id="downloadButton" hidden>Download</button>
     <p class="note">Open files only if you know who sent them. This page does not check for viruses.</p>
   </section>
@@ -520,6 +852,14 @@ body.locked main { min-height: 100vh; max-width: 420px; display: flex; flex-dire
 .account { margin: 0 0 .8rem; color: var(--muted); font-size: .9rem; text-align: right; }
 .account button { width: auto; margin: 0 0 0 .6rem; padding: .2rem .7rem; font-size: .85rem;
   color: #eef1f7; background: #232a3a; }
+.modes { display: flex; gap: .6rem; margin: 0 0 .8rem; padding: 0; border: 0; min-width: 0; }
+.modes label { flex: 1; margin: 0; cursor: pointer; }
+.modes input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.modes span { display: block; height: 100%; padding: .6rem .7rem; color: #eef1f7;
+  border: 1px solid var(--line); border-radius: 12px; }
+.modes b, .modes small { display: block; }
+.modes input:checked + span { border-color: var(--accent); background: rgba(34,197,94,.12); }
+.modes input:focus-visible + span { outline: 2px solid var(--accent); }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 `;
 
@@ -533,8 +873,11 @@ const PACKED = /\.(zip|rar|7z|tar|gz|bz2|xz|zst|cab)$/i;
 const $ = id => document.getElementById(id);
 const utf8 = text => new TextEncoder().encode(text);
 const wait = ms => new Promise(done => setTimeout(done, ms));
-const toText = bytes => btoa(String.fromCharCode(...bytes))
-  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const toText = bytes => {
+  let all = "";
+  for (const byte of bytes) all += String.fromCharCode(byte);
+  return btoa(all).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
 const toBytes = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")),
   c => c.charCodeAt(0));
 const total = files => files.reduce((sum, file) => sum + file.size, 0);
@@ -548,7 +891,8 @@ const clean = name => String(name)
 function size(n) {
   if (n < 1024) return n + " B";
   if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
-  return (n / 1048576).toFixed(1) + " MB";
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+  return (n / 1073741824).toFixed(2) + " GB";
 }
 
 // The size an upload is stretched to, so the server cannot tell the real one
@@ -757,7 +1101,7 @@ function remember(value) {
 function showLogin(message) {
   remember("");
   document.body.className = "locked";
-  for (const id of ["title", "send", "done"]) $(id).hidden = true;
+  for (const id of ["title", "send", "done", "wait"]) $(id).hidden = true;
   $("login").hidden = false;
   $("loginStatus").textContent = message || "";
   say("");
@@ -831,8 +1175,10 @@ function showChosen() {
     remove.onclick = () => { if (!busy) { chosen.splice(index, 1); showChosen(); } };
     row.append(remove);
   });
-  say(chosen.length ? chosen.length + " file(s), " + size(total(chosen)) : "",
-    total(chosen) > MAX_BYTES);
+  const big = mode() === "store" && total(chosen) > MAX_BYTES;
+  say(chosen.length ? chosen.length + " file(s), " + size(total(chosen))
+    + (big && database && canDirect ? ". Too big for a copy: choose \"Send directly\"." : "") : "",
+    big);
 }
 
 function add(files) {
@@ -970,6 +1316,34 @@ async function checkSender(id, info) {
   return senderCode(raw);
 }
 
+// The list of files, the sender's code and a warning for risky file types.
+function showFiles(info, sender) {
+  info.files.forEach(file => item($("files"), clean(file.name), size(file.size)));
+
+  $("who").hidden = false;
+  $("who").textContent = !sender
+    ? "Not signed: this link cannot show who sent it."
+    : "Sender code: " + sender + ". " + (knownSenders().includes(sender)
+      ? "You have opened files from this sender before."
+      : "New sender. Call them and check that their code is the same.");
+
+  const names = info.files.map(file => clean(file.name));
+  const risky = names.filter(name => RISKY.test(name));
+  if (risky.length || names.some(name => PACKED.test(name))) {
+    $("warning").hidden = false;
+    $("warning").textContent = risky.length
+      ? "Careful: " + risky.join(", ") + " can run programs or scripts and harm your device."
+      : "Careful: a compressed file can hide harmful programs inside.";
+    $("sureBox").hidden = !risky.length;
+    $("downloadButton").disabled = risky.length > 0;
+  }
+  $("onceNote").hidden = !info.once;
+  $("openButton").hidden = true;
+  $("passwordBox").hidden = true;
+  $("downloadButton").hidden = false;
+  say(info.files.length + " file(s), " + size(total(info.files)));
+}
+
 async function openLink() {
   const id = link[1], password = link[3] ? $("secretWord").value : "";
   if (link[3] && !password) return say("Type the password.", true);
@@ -988,35 +1362,32 @@ async function openLink() {
     }
     const sender = await checkSender(id, info);
     opened = {id, key, burn, info, sender};
-    info.files.forEach(file => item($("files"), clean(file.name), size(file.size)));
-
-    $("who").hidden = false;
-    $("who").textContent = !sender
-      ? "Not signed: this link cannot show who sent it."
-      : "Sender code: " + sender + ". " + (knownSenders().includes(sender)
-        ? "You have opened files from this sender before."
-        : "New sender. Call them and check that their code is the same.");
-
-    const names = info.files.map(file => clean(file.name));
-    const risky = names.filter(name => RISKY.test(name));
-    if (risky.length || names.some(name => PACKED.test(name))) {
-      $("warning").hidden = false;
-      $("warning").textContent = risky.length
-        ? "Careful: " + risky.join(", ") + " can run programs or scripts and harm your device."
-        : "Careful: a compressed file can hide harmful programs inside.";
-      $("sureBox").hidden = !risky.length;
-      $("downloadButton").disabled = risky.length > 0;
-    }
-    $("onceNote").hidden = !info.once;
-    $("openButton").hidden = true;
-    $("passwordBox").hidden = true;
-    $("downloadButton").hidden = false;
-    say(info.files.length + " file(s), " + size(total(info.files)));
+    showFiles(info, sender);
   } catch (error) {
     say(gone(error), true);
   } finally {
     $("openButton").disabled = false;
   }
+}
+
+// A "Save" link for every file. Returns the last one.
+function saveLinks(files, blobs, once = true) {
+  let last = null;
+  files.forEach((file, index) => {
+    const anchor = document.createElement("a");
+    anchor.href = URL.createObjectURL(blobs[index]);
+    anchor.download = clean(file.name);
+    anchor.textContent = "Save " + clean(file.name);
+    if (once) {   // warn before closing while something is not saved yet
+      unsaved++;
+      anchor.addEventListener("click", () => { unsaved--; }, {once: true});
+    }
+    const row = document.createElement("li");
+    row.append(anchor);
+    $("files").append(row);
+    last = anchor;
+  });
+  return last;
 }
 
 async function download() {
@@ -1048,24 +1419,10 @@ async function download() {
     if (all.size !== expected || expected < total(info.files))
       throw new Error("The file is incomplete. Ask for it again.");
     $("files").replaceChildren();
-    let start = 0, last = null;
-    for (const file of info.files) {
-      // "octet-stream" makes the browser save it, never run it as a page
-      const blob = all.slice(start, start + file.size, "application/octet-stream");
-      start += file.size;
-      const anchor = document.createElement("a");
-      anchor.href = URL.createObjectURL(blob);
-      anchor.download = clean(file.name);
-      anchor.textContent = "Save " + clean(file.name);
-      if (info.once) {
-        unsaved++;
-        anchor.addEventListener("click", () => { unsaved--; }, {once: true});
-      }
-      last = anchor;
-      const row = document.createElement("li");
-      row.append(anchor);
-      $("files").append(row);
-    }
+    let start = 0;
+    // "octet-stream" makes the browser save it, never run it as a page
+    const blobs = info.files.map(file => all.slice(start, start += file.size, "application/octet-stream"));
+    const last = saveLinks(info.files, blobs, info.once);
     let after = "";
     if (info.once) {
       try {
@@ -1088,6 +1445,471 @@ async function download() {
   }
 }
 
+// ---------------------------------------------------------------- what this website can do
+
+let database = false;
+const canPasskey = !!(window.PublicKeyCredential && navigator.credentials);
+const canDirect = !!window.RTCPeerConnection;
+const mode = () => database && canDirect && $("modeDirect").checked ? "direct" : "store";
+
+function showFeatures() {
+  $("keySignIn").hidden = !(database && canPasskey);
+  $("keys").hidden = !(database && canPasskey);
+  $("modes").hidden = !(database && canDirect);
+  showMode();
+}
+
+function showMode() {
+  const direct = mode() === "direct";
+  $("keepBox").hidden = direct;
+  $("onceBox").hidden = direct;
+  $("sendButton").textContent = direct ? "Make a direct link" : "Lock and send";
+  $("limit").textContent = direct ? "any size" : "up to 100 MB";
+}
+
+async function loadFeatures() {
+  try { database = (await ask("GET", "/api/features")).database; } catch (error) { return; }
+  $("noDatabase").hidden = database;
+  showFeatures();
+}
+
+async function ask(method, path, data, code) {
+  const response = await call(method, path, code ? auth(code) : {},
+    data ? JSON.stringify(data) : undefined);
+  return response.json();
+}
+
+// ---------------------------------------------------------------- fingerprint, face or PIN
+
+const bytesText = buffer => toText(new Uint8Array(buffer));
+
+async function keySignIn() {
+  $("keySignIn").disabled = true;
+  $("loginStatus").textContent = "";
+  try {
+    const {challenge} = await ask("POST", "/api/passkey/challenge");
+    const got = await navigator.credentials.get({publicKey: {challenge: utf8(challenge),
+      rpId: location.hostname, userVerification: "required", timeout: 60000}});
+    const answer = await ask("POST", "/api/passkey/login", {id: bytesText(got.rawId),
+      clientData: bytesText(got.response.clientDataJSON),
+      authData: bytesText(got.response.authenticatorData),
+      signature: bytesText(got.response.signature)});
+    remember(answer.email + ":" + answer.pass);
+    showSend();
+  } catch (error) {
+    $("loginStatus").textContent = error.name === "NotAllowedError"
+      ? "Cancelled, or not set up on this device yet. Sign in with your password first."
+      : error.message;
+  } finally {
+    $("keySignIn").disabled = false;
+  }
+}
+
+async function keySetUp() {
+  const code = credential;
+  $("keySetUp").disabled = true;
+  say("");
+  try {
+    const {challenge, email} = await ask("POST", "/api/passkey/options", null, code);
+    const made = await navigator.credentials.create({publicKey: {challenge: utf8(challenge),
+      rp: {id: location.hostname, name: "0xCipherLink"},
+      user: {id: await digest(utf8(email)), name: email, displayName: email},
+      pubKeyCredParams: [{type: "public-key", alg: -7}, {type: "public-key", alg: -257}],
+      authenticatorSelection: {residentKey: "required", requireResidentKey: true,
+        userVerification: "required"},
+      attestation: "none", timeout: 60000}});
+    await ask("POST", "/api/passkey/register", {id: bytesText(made.rawId),
+      clientData: bytesText(made.response.clientDataJSON),
+      authData: bytesText(made.response.getAuthenticatorData()),
+      publicKey: bytesText(made.response.getPublicKey()),
+      alg: made.response.getPublicKeyAlgorithm()}, code);
+    say("Done. Next time press \"Use fingerprint, face or PIN\".");
+  } catch (error) {
+    if (refused(error)) return;
+    say(error.name === "NotAllowedError" ? "Cancelled. Nothing was set up."
+      : error.name === "Error" ? error.message
+      : "This device or browser cannot do it.", true);
+  } finally {
+    $("keySetUp").disabled = false;
+  }
+}
+
+async function keyOff() {
+  if (!confirm("Turn off fingerprint sign-in for your email on every device?")) return;
+  try {
+    await ask("DELETE", "/api/passkey", null, credential);
+    say("Turned off. Passwords work as before.");
+  } catch (error) {
+    if (!refused(error)) say(error.message, true);
+  }
+}
+
+// ---------------------------------------------------------------- direct sending
+// The two browsers connect to each other and the files go straight across, locked on the
+// way. The website only passes the "how to reach me" notes, locked with the link's key.
+
+const PART = 65536, BIG = 200 * 1048576, ROOM_MS = 3600 * 1000;
+const ICE = {iceServers: [{urls: "stun:stun.cloudflare.com:3478"}]};
+const NO_LINE = "Could not connect directly. Some networks (office, college, mobile data) "
+  + "block it. Try both on the same Wi-Fi, or ask for a stored copy instead.";
+
+const roomOf = async secret => toText((await digest(
+  new Uint8Array([...utf8("0xCipherLink:room:"), ...secret]))).slice(0, 16));
+
+async function lockText(key, label, text) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = await crypto.subtle.encrypt({name: "AES-GCM", iv, additionalData: utf8(label)},
+    key, utf8(text));
+  return toText(new Uint8Array([...iv, ...new Uint8Array(sealed)]));
+}
+
+async function unlockText(key, label, text) {
+  const all = toBytes(text);
+  return new TextDecoder().decode(await crypto.subtle.decrypt(
+    {name: "AES-GCM", iv: all.slice(0, 12), additionalData: utf8(label)}, key, all.slice(12)));
+}
+
+const directText = (room, files) => utf8(JSON.stringify(
+  ["0xCipherLink direct", room, files.map(f => [f.name, f.size])]));
+
+// Waits until this side knows the addresses it can be reached at.
+function gathered(pc) {
+  return new Promise(done => {
+    if (pc.iceGatheringState === "complete") return done();
+    const timer = setTimeout(done, 3000);
+    pc.addEventListener("icegatheringstatechange", () => {
+      if (pc.iceGatheringState === "complete") { clearTimeout(timer); done(); }
+    });
+  });
+}
+
+let screenLock = null;
+async function stayAwake(on) {
+  try {
+    if (on && navigator.wakeLock) screenLock = await navigator.wakeLock.request("screen");
+    else if (!on && screenLock) { await screenLock.release(); screenLock = null; }
+  } catch (error) {}
+}
+
+function showMoving(word, done, whole, begun) {
+  const part = whole ? Math.min(done / whole, 1) : 1;
+  const passed = (Date.now() - begun) / 1000;
+  progress(part);
+  say(word + " " + Math.floor(part * 100) + "%  (" + size(done) + " of " + size(whole) + ")"
+    + (passed > 2 && part > 0.02 ? ", about " + timeLeft(passed / part - passed) : ""));
+}
+
+// ------------------------------- the side that sends
+
+let job = null;
+
+async function sendDirect() {
+  const code = credential, password = $("password").value;
+  if (!chosen.length) return say("Choose a file first.", true);
+  if (chosen.length > MAX_FILES) return say("Send at most " + MAX_FILES + " files at once.", true);
+  if (!code) return showLogin();
+  busy = true;
+  $("sendButton").disabled = true;
+  try {
+    say("Preparing...");
+    const secret = crypto.getRandomValues(new Uint8Array(32));
+    const room = await roomOf(secret);
+    const {key} = await derive(secret, password, room);
+    const me = await senderKeys();
+    const files = chosen.slice();
+    const info = {files: files.map(f => ({name: f.name, size: f.size})), sender: toText(me.raw)};
+    info.signature = toText(new Uint8Array(await crypto.subtle.sign(
+      {name: "ECDSA", hash: "SHA-256"}, me.pair.privateKey, directText(room, info.files))));
+    await ask("POST", "/api/direct",
+      {room, info: await lockText(key, "info " + room, JSON.stringify(info))}, code);
+    job = {room, key, code, files, pc: null, sending: false, over: false};
+    $("directLink").value = location.origin + "/#direct." + toText(secret) + (password ? ".p" : "");
+    $("mineDirect").textContent = "Your sender code: " + me.code + ". The receiver sees it too."
+      + (password ? " Tell them the password a different way." : "");
+    $("directStop").textContent = "Cancel";
+    $("send").hidden = true;
+    $("wait").hidden = false;
+    chosen = [];
+    $("password").value = "";
+    showChosen();
+    say("Waiting for the other person to open the link...");
+    waitForThem(job);
+  } catch (error) {
+    busy = false;
+    if (!refused(error)) say(error.message, true);
+  } finally {
+    $("sendButton").disabled = false;
+  }
+}
+
+function finish(task, message, bad) {
+  if (task.over) return;
+  task.over = true;
+  busy = false;
+  ask("DELETE", "/api/direct/" + task.room, null, task.code).catch(() => {});
+  setTimeout(() => task.pc && task.pc.close(), 1500);
+  stayAwake(false);
+  progress(null);
+  $("directLink").value = "";
+  $("directStop").textContent = "Send more";
+  if (message !== undefined) say(message, bad);
+}
+
+// Looks every few seconds for somebody who opened the link and pressed Receive.
+async function waitForThem(task) {
+  let seen = 0;
+  const begun = Date.now();
+  while (!task.over) {
+    await wait(Date.now() - begun < 300000 ? 2000 : 5000);
+    if (task.over) return;
+    if (task.sending) continue;
+    if (Date.now() - begun > ROOM_MS)
+      return finish(task, "Nobody received it within 1 hour. Make a new link.", true);
+    try {
+      const offer = await ask("GET", "/api/direct/" + task.room + "/offer", null, task.code);
+      if (task.over || task.sending || offer.n <= seen) continue;
+      seen = offer.n;
+      await answerThem(task, offer);
+    } catch (error) {
+      if (error.status === 404) return finish(task, "This link has expired. Make a new one.", true);
+      if (error.status === 403) { finish(task); return void refused(error); }
+      say(error.message || "Could not connect. Waiting for them to try again.", true);
+    }
+  }
+}
+
+async function answerThem(task, offer) {
+  if (task.pc) task.pc.close();
+  const pc = task.pc = new RTCPeerConnection(ICE);
+  pc.ondatachannel = event => giveFiles(task, pc, event.channel);
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState !== "failed" || task.over || task.pc !== pc) return;
+    if (task.sending) lost(task, pc); else say(NO_LINE, true);
+  };
+  await pc.setRemoteDescription({type: "offer",
+    sdp: await unlockText(task.key, "offer " + task.room, offer.data)});
+  await pc.setLocalDescription(await pc.createAnswer());
+  await gathered(pc);
+  say("Someone is connecting...");
+  await ask("POST", "/api/direct/" + task.room + "/answer",
+    {n: offer.n, data: await lockText(task.key, "answer " + task.room, pc.localDescription.sdp)},
+    task.code);
+}
+
+// Waits until the send queue has room again, or the line closes.
+const drained = channel => new Promise(done => {
+  const go = () => {
+    clearInterval(timer);
+    channel.removeEventListener("bufferedamountlow", go);
+    done();
+  };
+  const timer = setInterval(() => { if (channel.readyState !== "open") go(); }, 200);
+  channel.addEventListener("bufferedamountlow", go);
+});
+
+// The line to the receiver broke while files were going.
+function lost(task, pc) {
+  if (task.over || !task.sending || task.pc !== pc) return;
+  task.sending = false;
+  pc.close();
+  stayAwake(false);
+  progress(null);
+  say("The connection dropped. Ask them to press Receive again.", true);
+}
+
+async function giveFiles(task, pc, channel) {
+  const whole = total(task.files);
+  let sent = 0;
+  channel.onmessage = event => {
+    if (event.data === "ok") finish(task, "Received. They have every file.");
+  };
+  channel.onclose = () => lost(task, pc);
+  if (channel.readyState !== "open") await new Promise(done => { channel.onopen = done; });
+  task.sending = true;
+  stayAwake(true);
+  const begun = Date.now();
+  channel.bufferedAmountLowThreshold = 1 << 20;
+  try {
+    for (const file of task.files) {
+      for (let at = 0; at < file.size; at += 1 << 20) {
+        const block = await file.slice(at, at + (1 << 20)).arrayBuffer();
+        for (let i = 0; i < block.byteLength; i += PART) {
+          if (channel.bufferedAmount > 4 << 20) await drained(channel);
+          if (channel.readyState !== "open" || task.over) return;
+          const piece = block.slice(i, i + PART);
+          channel.send(piece);
+          sent += piece.byteLength;
+        }
+        showMoving("Sending...", Math.max(sent - channel.bufferedAmount, 0), whole, begun);
+      }
+    }
+    channel.send("end");
+    say("Almost done, waiting for them to confirm...");
+  } catch (error) {
+    lost(task, pc);
+    if (error.name === "NotReadableError" || error.name === "NotFoundError")
+      say("Could not read a file. Press Cancel and choose it again.", true);
+  }
+}
+
+// ------------------------------- the side that receives
+
+const directLink = location.hash.match(/^#direct\.([A-Za-z0-9_-]{43})(\.p)?$/);
+
+async function openDirect() {
+  const password = directLink[2] ? $("secretWord").value : "";
+  if (directLink[2] && !password) return say("Type the password.", true);
+  $("openButton").disabled = true;
+  say("Checking...");
+  try {
+    const secret = toBytes(directLink[1]);
+    const room = await roomOf(secret);
+    const locked = (await ask("GET", "/api/direct/" + room)).info;
+    const {key} = await derive(secret, password, room);
+    let info;
+    try { info = JSON.parse(await unlockText(key, "info " + room, locked)); }
+    catch (error) {
+      throw new Error(directLink[2] ? "Wrong password." : "This link is wrong, or was changed.");
+    }
+    const raw = toBytes(info.sender);
+    const signer = await crypto.subtle.importKey("raw", raw, {name: "ECDSA", namedCurve: "P-256"},
+      true, ["verify"]);
+    if (!await crypto.subtle.verify({name: "ECDSA", hash: "SHA-256"}, signer,
+      toBytes(info.signature), directText(room, info.files)))
+      throw new Error("The sender's signature is wrong. Do not use these files.");
+    const sender = await senderCode(raw);
+    opened = {direct: true, room, key, info, sender};
+    showFiles(info, sender);
+    $("directNote").hidden = false;
+    $("downloadButton").textContent = "Receive";
+  } catch (error) {
+    say(error.message, true);
+  } finally {
+    $("openButton").disabled = false;
+  }
+}
+
+// Takes the bytes off the line and cuts them back into files.
+function collect(channel, info, disk) {
+  const whole = total(info.files), blobs = [];
+  let index = 0, have = 0, got = 0, loose = [], blocks = [], writing = Promise.resolve();
+  let shown = 0, begun = 0;
+  const close = () => {   // finishes every file that is complete, including empty ones
+    while (index < info.files.length && have === info.files[index].size) {
+      blobs.push(new Blob([...blocks, ...loose], {type: "application/octet-stream"}));
+      blocks = []; loose = []; have = 0; index++;
+    }
+  };
+  return new Promise((done, failed) => {
+    const wrong = () => failed(new Error("The data did not arrive correctly. Press Receive again."));
+    channel.onclose = () => failed(new Error("The connection dropped. Press Receive to try again."));
+    channel.onmessage = event => {
+      if (event.data === "end") {
+        close();
+        if (got !== whole || index !== info.files.length) return wrong();
+        writing.then(() => disk && disk.close()).then(() => done(blobs), failed);
+        return;
+      }
+      let rest = new Uint8Array(event.data);
+      begun = begun || Date.now();
+      got += rest.length;
+      if (got > whole) return wrong();
+      if (disk) {
+        const piece = rest;
+        writing = writing.then(() => disk.write(piece));
+        writing.catch(failed);
+        have += piece.length;
+      } else {
+        while (rest.length) {
+          close();
+          const piece = rest.subarray(0, info.files[index].size - have);
+          loose.push(piece);
+          have += piece.length;
+          rest = rest.subarray(piece.length);
+        }
+        if (loose.length >= 256) { blocks.push(new Blob(loose)); loose = []; }
+      }
+      if (disk) close();
+      if (Date.now() - shown > 200) {
+        shown = Date.now();
+        showMoving("Receiving...", got, whole, begun);
+      }
+    };
+  });
+}
+
+async function receiveDirect() {
+  const {room, key, info, sender} = opened;
+  $("downloadButton").disabled = true;
+  let disk = null, pc = null;
+  try {
+    // one big file can go straight to the disk, where the browser allows it
+    const name = info.files.length === 1 ? clean(info.files[0].name) : "";
+    if (window.showSaveFilePicker && name && info.files[0].size > BIG && !RISKY.test(name)) {
+      try {
+        disk = await (await showSaveFilePicker({suggestedName: name})).createWritable();
+      } catch (error) {
+        if (error.name === "AbortError") return void ($("downloadButton").disabled = false);
+      }
+    }
+    busy = true;
+    stayAwake(true);
+    say("Connecting to the sender...");
+    pc = new RTCPeerConnection(ICE);
+    const channel = pc.createDataChannel("files");
+    channel.binaryType = "arraybuffer";
+    const arrived = collect(channel, info, disk);
+    arrived.catch(() => {});
+    let joined = false;
+    const opening = new Promise(done => { channel.onopen = () => { joined = true; done(); }; });
+    const broken = new Promise((done, failed) => {
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed") failed(new Error(joined
+          ? "The connection dropped. Press Receive to try again." : NO_LINE));
+      };
+    });
+    broken.catch(() => {});
+    await pc.setLocalDescription(await pc.createOffer());
+    await gathered(pc);
+    const {n} = await ask("POST", "/api/direct/" + room + "/offer",
+      {data: await lockText(key, "offer " + room, pc.localDescription.sdp)});
+    let answer = null;
+    for (let i = 0; i < 40 && !answer; i++) {
+      await wait(1500);
+      answer = (await ask("GET", "/api/direct/" + room + "/answer?n=" + n)).data;
+    }
+    if (!answer) throw new Error("The sender did not answer. Ask them to keep their page open, "
+      + "then press Receive again.");
+    await pc.setRemoteDescription({type: "answer",
+      sdp: await unlockText(key, "answer " + room, answer)});
+    await Promise.race([opening, broken, wait(30000).then(() => {
+      if (!joined) throw new Error(NO_LINE);
+    })]);
+    const blobs = await Promise.race([arrived, broken]);
+    channel.send("ok");
+    $("files").replaceChildren();
+    if (disk) item($("files"), name, "saved");
+    else saveLinks(info.files, blobs);
+    if (sender) rememberSender(sender);
+    $("downloadButton").hidden = true;
+    $("sureBox").hidden = true;
+    $("directNote").hidden = true;
+    say(disk ? "Done. The file is saved."
+      : "Done. Save your files before closing this page.");
+    const line2 = pc;
+    setTimeout(() => line2.close(), 5000);
+  } catch (error) {
+    if (disk) disk.abort().catch(() => {});
+    if (pc) pc.close();
+    say(error.message, true);
+    $("downloadButton").disabled = false;
+  } finally {
+    busy = false;
+    stayAwake(false);
+    progress(null);
+  }
+}
+
 // ---------------------------------------------------------------- start
 
 $("picker").onchange = () => { add($("picker").files); $("picker").value = ""; };
@@ -1098,7 +1920,7 @@ $("drop").ondrop = event => {
   $("drop").className = "";
   add(event.dataTransfer.files);
 };
-$("sendButton").onclick = send;
+$("sendButton").onclick = () => mode() === "direct" ? sendDirect() : send();
 $("loginForm").onsubmit = signIn;
 $("signOut").onclick = signOut;
 $("remove").onclick = removeSent;
@@ -1108,10 +1930,24 @@ $("copy").onclick = async () => {
   try { await navigator.clipboard.writeText($("link").value); say("Copied."); }
   catch (error) { $("link").select(); say("Press Ctrl+C to copy."); }
 };
-$("openButton").onclick = openLink;
-$("downloadButton").onclick = download;
+$("openButton").onclick = () => directLink ? openDirect() : openLink();
+$("downloadButton").onclick = () => opened.direct ? receiveDirect() : download();
+$("keySignIn").onclick = keySignIn;
+$("keySetUp").onclick = keySetUp;
+$("keyOff").onclick = keyOff;
+$("modeStore").onchange = $("modeDirect").onchange = () => { showMode(); showChosen(); };
+$("directStop").onclick = () => {
+  if (job && !job.over) finish(job, "Cancelled. The link no longer works.");
+  $("wait").hidden = true;
+  $("send").hidden = false;
+  if ($("status").textContent.indexOf("Cancelled") !== 0) say("");
+};
+$("directCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("directLink").value); say("Copied. Waiting for them..."); }
+  catch (error) { $("directLink").select(); say("Press Ctrl+C to copy."); }
+};
 $("sure").onchange = () => { $("downloadButton").disabled = !$("sure").checked; };
-$("secretWord").onkeydown = event => { if (event.key === "Enter") openLink(); };
+$("secretWord").onkeydown = event => { if (event.key === "Enter") $("openButton").click(); };
 window.onbeforeunload = () => (busy || unsaved > 0) ? true : undefined;
 window.onhashchange = () => location.reload();
 
@@ -1126,13 +1962,14 @@ document.addEventListener("pointermove", event => {
 if (!location.hash) {
   try { credential = sessionStorage.getItem(LOGIN) || ""; } catch (error) {}
   if (credential) showSend(); else showLogin();
+  loadFeatures();
   senderKeys().then(me => {
     $("mine").textContent = "Your sender code: " + me.code
       + (me.kept ? "" : " (this browser cannot keep it, so it will change)");
   }).catch(() => {});
-} else if (link) {
+} else if (link || directLink) {
   $("receive").hidden = false;
-  $("passwordBox").hidden = !link[3];
+  $("passwordBox").hidden = !(link ? link[3] : directLink[2]);
 } else {
   say("This link is incomplete. Copy the whole link again.", true);
 }
