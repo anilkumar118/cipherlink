@@ -1,0 +1,4 @@
+# What build_exe.bat needs: the app's libraries and the tool that makes the .exe.
+#   uv pip compile requirements-build.in --universal --python-version 3.10 --generate-hashes -o requirements-build.txt
+-r requirements.in
+pyinstaller==6.22.3

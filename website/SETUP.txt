@@ -1,0 +1,89 @@
+0xCipherLink website
+====================
+
+Files are locked in the sender's browser, kept on Cloudflare's free plan, and then
+delete themselves. Your own computer can be off.
+
+The desktop app is in the "app" folder.
+
+
+UPDATE A WEBSITE THAT IS ALREADY ONLINE
+Your FILES binding and UPLOAD_CODE stay as they are.
+
+1. Open your worker on Cloudflare and press "Edit code".
+2. In this folder, right-click worker.js, "Open with", "Notepad".
+   (Do not double-click it.) Press Ctrl+A, then Ctrl+C.
+3. Click inside Cloudflare's editor, press Ctrl+A, then Ctrl+V.
+4. Press "Deploy". Reload your website.
+
+
+TURN ON TWO-STEP LOGIN (important)
+Whoever gets into your Cloudflare account can change your website.
+On Cloudflare, press the person icon (top right), open your profile, then
+"Authentication", and turn on two-step verification. Keep the backup codes safe.
+
+
+PUT IT ONLINE (only for a new account)
+Button names on Cloudflare can change a little.
+
+1. Make a free account at https://dash.cloudflare.com
+2. Open "Workers KV", press "Create a KV namespace".
+   Name: cipherlink-files     Press "Create".
+3. Open "Workers & Pages", press "Create application",
+   then "Start with Hello World!", then "Get started".
+   Name: cipherlink     Press "Deploy".
+4. Open your worker, press "Edit code", paste all of worker.js, press "Deploy".
+5. Open your worker, then "Bindings", "Add binding", "KV namespace".
+   Variable name: FILES        (capital letters)
+   Namespace:     cipherlink-files
+6. Open your worker, then "Settings", "Variables and Secrets", "Add".
+   Type:          Secret
+   Variable name: UPLOAD_CODE  (capital letters)
+   Value:         your own long code, 12 characters or more
+   Press "Deploy".
+7. Your website address is shown on the worker page. It ends with .workers.dev
+
+
+SEND
+Choose files, pick "Delete after", add a password if you like, type the upload
+code and press "Lock and send". You see the percentage and the time left.
+Copy the link and give it to the other person.
+Tell them the password a different way.
+
+"Also delete after the first download" is ticked at the start.
+- Ticked: the link works for one download. Do not open it yourself.
+- Not ticked: anyone with the link can download until the time ends.
+  Untick it when you send one link to several people.
+
+To delete a link later: open your website, type the upload code, open
+"Delete a link you sent earlier", paste the link and press the button.
+
+RECEIVE
+Open the link in Chrome or your normal browser, press "Show files", then
+"Download". Save every file before closing the page.
+
+
+SENDER CODE
+Your browser has its own sender code, like AB12-CD34-EF56-7890. The receiver
+sees it. The first time, phone each other and check that the code is the same.
+A different browser or computer has a different code. Clearing the browser's
+data makes a new one.
+
+LIMITS (free plan)
+- 100 MB in one send, up to 100 files.
+- 1 GB stored at the same time (about ten full-size sends).
+- About 60 full-size sends in one day.
+
+WHAT IT CANNOT DO
+- It does not check for viruses. It only warns about risky file types.
+- After 5 wrong upload codes, that connection is blocked for 15 minutes (this
+  includes you). Someone using many connections gets more tries, so use a long,
+  unusual code.
+- "Delete after the first download" is not a strict lock. It can take a minute,
+  two people opening at the same moment can both get the files, and someone who
+  alters the page's code can skip the delete.
+- Cloudflare cannot read your files or their names. It can see times, and
+  roughly (not exactly) how big a send is.
+- No security expert has checked it.
+- It is your website, so you are responsible for what is stored on it.
+- If the link is lost, the files cannot be got back.

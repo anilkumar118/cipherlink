@@ -1,0 +1,7 @@
+# The libraries the app needs, at fixed versions.
+# requirements.txt is made from this file, with a checksum for every download:
+#   uv pip compile requirements.in --universal --python-version 3.10 --generate-hashes -o requirements.txt
+cryptography==51.0.1
+qrcode==8.3.1
+customtkinter==6.0.0
+spake2==0.9
