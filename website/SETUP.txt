@@ -44,9 +44,29 @@ Button names on Cloudflare can change a little.
 7. Your website address is shown on the worker page. It ends with .workers.dev
 
 
+USE IT LIKE AN APP ON A PHONE
+Android: open your website in Chrome, tap the three dots, then "Add to Home screen"
+(or "Install app").
+iPhone: open your website in Safari, tap Share, then "Add to Home Screen".
+It gets its own icon and opens full screen. It is still your website, so it needs internet.
+
+
+SIGN IN (who may send)
+Receiving needs no sign-in: whoever has the link opens it.
+You:           Email: your email     Password: your upload code
+Add a person:  open your worker, "Settings", "Variables and Secrets", "Add".
+               Type: Secret    Name: USER_ravi    (USER_ and then any word)
+               Value: their-email:their-password      for example
+                      ravi@gmail.com:blue-river-42
+               The password needs 8 characters or more. Press "Deploy".
+Stop a person: delete their USER_ line there and press "Deploy".
+In the desktop app they type  email:password  in the "Upload code" box.
+The website never sends an e-mail. The address is only the sign-in name.
+
+
 SEND
-Choose files, pick "Delete after", add a password if you like, type the upload
-code and press "Lock and send". You see the percentage and the time left.
+Choose files, pick "Delete after", add a password if you like
+and press "Lock and send". You see the percentage and the time left.
 Copy the link and give it to the other person.
 Tell them the password a different way.
 
@@ -55,7 +75,7 @@ Tell them the password a different way.
 - Not ticked: anyone with the link can download until the time ends.
   Untick it when you send one link to several people.
 
-To delete a link later: open your website, type the upload code, open
+To delete a link later: open your website, sign in, open
 "Delete a link you sent earlier", paste the link and press the button.
 
 RECEIVE
@@ -76,7 +96,7 @@ LIMITS (free plan)
 
 WHAT IT CANNOT DO
 - It does not check for viruses. It only warns about risky file types.
-- After 5 wrong upload codes, that connection is blocked for 15 minutes (this
+- After 5 wrong passwords or codes, that connection is blocked for 15 minutes (this
   includes you). Someone using many connections gets more tries, so use a long,
   unusual code.
 - "Delete after the first download" is not a strict lock. It can take a minute,

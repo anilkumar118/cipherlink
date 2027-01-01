@@ -6,6 +6,11 @@
 // The Worker needs two things in its settings:
 //   a KV namespace binding called  FILES
 //   a Secret called                UPLOAD_CODE   (12 characters or more)
+//
+// Sending needs a sign-in with e-mail and password. The owner types any e-mail address and
+// the upload code. To let somebody else send, add a Secret called USER_theirname holding
+// their-email:their-password (password of 8 characters or more). Delete that Secret to
+// stop them. Receiving needs no sign-in. No e-mail is ever sent.
 
 const CHUNK = 8 * 1024 * 1024;          // file bytes in one stored piece
 const MAX_BYTES = 100 * 1024 * 1024;    // largest single send
@@ -14,13 +19,14 @@ const TAG = 16;                         // AES-GCM adds this to every piece
 const MAX_INFO = 256 * 1024;            // the locked list of file names
 const TTLS = [3600, 86400, 604800];     // 1 hour, 1 day, 7 days
 const MIN_CODE = 12;
+const MIN_PASSWORD = 8;                 // for the extra accounts
 const MAX_TRIES = 5;                    // wrong upload codes from one address
 const BLOCK_SECONDS = 15 * 60;
 const ID = /^[A-Za-z0-9_-]{22}$/;
 
 const HEADERS = {
   "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; " +
-    "connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "connect-src 'self'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
@@ -65,7 +71,30 @@ function caller(request) {
   return parts.slice(0, 4).map(part => parseInt(part, 16).toString(16)).join(":");
 }
 
-// Returns 200 (right), 403 (wrong) or 429 (blocked for a while).
+// "given" is the upload code itself (the desktop app) or "email:password" (the sign-in).
+// Returns "yes", "no", or "short" for a right password that is too short to be allowed.
+async function judge(given, env) {
+  const code = await sha256(env.UPLOAD_CODE);
+  if (same(await sha256(given), code)) return "yes";
+  const colon = given.indexOf(":");
+  const email = given.slice(0, Math.max(colon, 0)).trim().toLowerCase();
+  if (!email.includes("@")) return "no";
+  const password = await sha256(given.slice(colon + 1));
+  if (same(password, code)) return "yes";   // the owner
+  let wanted = "";
+  for (const key of Object.keys(env)) {
+    if (!key.toUpperCase().startsWith("USER_") || typeof env[key] !== "string") continue;
+    const at = env[key].indexOf(":");
+    if (at > 0 && env[key].slice(0, at).trim().toLowerCase() === email)
+      wanted = env[key].slice(at + 1).trim();
+  }
+  // compared even when there is no such e-mail, so both answers take as long
+  const right = same(password, await sha256(wanted || crypto.randomUUID()));
+  if (!right || !wanted) return "no";
+  return wanted.length >= MIN_PASSWORD ? "yes" : "short";
+}
+
+// Returns 200 (right), 403 (wrong), 429 (blocked for a while) or 503 (password too short).
 async function checkCode(request, env) {
   // No code at all is not a guess. (Other websites cannot send this header from your
   // browser, so they cannot get you blocked.)
@@ -76,7 +105,7 @@ async function checkCode(request, env) {
 
   let given = "";
   try { given = decodeURIComponent(request.headers.get("X-Upload-Code") || ""); } catch (e) {}
-  const right = same(await sha256(given), await sha256(env.UPLOAD_CODE));
+  const verdict = await judge(given, env);
 
   // Nothing waits between here and the answer, so guesses sent all at once are
   // judged one by one. Once blocked, right and wrong codes get the same answer.
@@ -87,9 +116,9 @@ async function checkCode(request, env) {
     tries.set(address, entry);
   }
   if (marked || entry.count >= MAX_TRIES) return 429;
-  if (right) {
+  if (verdict !== "no") {
     entry.count = 0;
-    return 200;
+    return verdict === "yes" ? 200 : 503;
   }
   entry.count++;
   if (entry.count >= MAX_TRIES) {
@@ -148,7 +177,10 @@ async function api(request, env, url) {
     return fail(503, "Setup is not finished: add a Secret called UPLOAD_CODE with 12 or more characters.");
   const verdict = await checkCode(request, env);
   if (verdict === 429) return fail(429, "Too many wrong codes. Wait 15 minutes and try again.");
+  if (verdict === 503)
+    return fail(503, "This account's password is too short. The owner must use 8 or more characters.");
   if (verdict !== 200) return fail(403, "Wrong upload code.");
+  if (method === "POST" && kind === "signin") return json(200, {ok: true});
 
   const now = Math.floor(Date.now() / 1000);
   if (method === "POST" && kind === "start") {
@@ -194,9 +226,144 @@ export default {
       if (url.pathname === "/") return reply(200, PAGE, "text/html; charset=utf-8");
       if (url.pathname === "/style.css") return reply(200, STYLE, "text/css; charset=utf-8");
       if (url.pathname === "/app.js") return reply(200, SCRIPT, "text/javascript; charset=utf-8");
+      if (url.pathname === "/manifest.webmanifest")
+        return reply(200, MANIFEST, "application/manifest+json");
+      if (Object.hasOwn(ICONS, url.pathname))
+        return reply(200, Uint8Array.from(atob(ICONS[url.pathname]), c => c.charCodeAt(0)), "image/png");
     }
     return reply(404, "Not found", "text/plain");
   },
+};
+
+// -------------------------------------------- "Add to Home screen" on a phone
+
+const MANIFEST = JSON.stringify({
+  name: "0xCipherLink", short_name: "CipherLink", id: "/", start_url: "/", scope: "/",
+  display: "standalone", background_color: "#0b0e14", theme_color: "#0b0e14",
+  icons: [192, 512].flatMap(size => ["any", "maskable"].map(purpose =>
+    ({src: "/icon-" + size + ".png", sizes: size + "x" + size, type: "image/png", purpose}))),
+});
+
+const ICONS = {
+  "/icon-192.png":
+    "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAAAwFBMVEUjzGEixV4gtlgTPScSMyQSMiMSMSMRMSMR" +
+    "MCIQMCIRLyIQLyIQLyARLiIRLiEQLiERLSERLCEQLCEQKyAQKiAQKR8QKB8QJx8PJx8PJh4PJR4OJh4PJB0PIx0O" +
+    "JB0PIhwOIRwOIBwOHxsOHhsOHRoOHBoOGxoNGxkNGhkNGRkNGBgLGBINFxgNFhcMFhcMFRcLFhENFBcMFBcLFBAM" +
+    "ExcMExYNEhYMEhcMEhYLEw8MERULERULEBUKEA4LDxQLDRO3h8slAAAFt0lEQVR42u3af3ObNhgHcCGxpemapAUE" +
+    "NoNgftgGjDc3WbYkm+P3/64qnFxqsGMjCWE09L3rH77ThefDg0AFAV3yAAVQAAVQAAXgAvwieRRAAQYP+FXygAvJ" +
+    "owAKwAv4JHkUQAEGD/gseRRAAQYPuJI88gOuJY8CnB3wVfIogAIMHvBN8ijA2QGGwNxclevFqyuRxxAFuLkx8NgP" +
+    "QpLAH+PytyCAKSCGYfmhq6NtIPmnO2GADUPEsYCI8t3wNwQh1MBbNPID6YEvggDaL9/3SPVl2TshP4nBCdontA24" +
+    "cX1UnnptP8SAnNa70C7AMEMED1b/TiBzoV2A1WIMd4y0D8t/I3wOjDaP2SbACMjp106ENCEy+gkwwgb1E4GGQqOP" +
+    "ACNGoEH9JQHFRv8AZf1aw7QpALidGFHz+l8FLR24JYAZII0mgMzkPgEs59uB+Qvec4CAfLNHADPcr79cAb0t5w48" +
+    "mgG0e9QBc38Cl0sfO0rCIAjj2EX7N1iAklYuImDzBzvXtfrI2dengW2Z5X3CNLGffN0nIN9q4eBtAMxprQHkaTtz" +
+    "TbxDNJ2pXkfCuCcAPP4Ea6U5wW75r0ovqvcABVYvAPUGABg6Byqz8N64pB8AG1dOLYC+c7AwbCW1HiAP8wMc3uDa" +
+    "LQhe+PjwSNvxq1Q0s7gPzw+wprWqph9WhUNUvYYCuwcAx94FkAmAj2Bn1YsI+fbZAXZ1FUSeT0cAtl8fbJ0dYCWo" +
+    "0gDPbn69ATjF3IAxZ3DlqiDzEh8bbU+r3MjmPT43YBRXAfHo6PCJXpnF2D0/INgFQN0/Md6rDL/0R2cGjDxjpyIA" +
+    "T9Uzqj7MUHh2gH8BKxf1iYJwWr3iIm6Ay5dxcAmrF/Xx7E8ZzgLaBljeifEKoAB9A3h8cYMv1UnsnxifVAHJmLMA" +
+    "BVCAwQN8vnjhTQVgByfGV/9DgKYuZwHDBnhkNe9TPgeivcWc650J4LnhrMiWXgUQF/nRZM9VwDP5E5HrngHgjePM" +
+    "QNsdBZW3QqdTG052Usxm7F0AAUN8P3CD/HVDQe3NPziZ/eEaeRccu+VfZQgTIAjcmQM1oLUU8vlbL1y2StgAbtbo" +
+    "kzAFAaLC6w7gpUhrtf7tfM7drgB+cg3brr8UZF5nAAH1l8uQsBuAXyAB9Zct+O5104EYCgFo0IgZABPa3OZiGlC2" +
+    "YHlLXQ4DYCkMADMGQEibSQqFAUbRhLYcasAkHosCkFelaRcAA4qqnzwKugCYkgOSngEiyoRTC1IsMz/aLvTRemhC" +
+    "W49IQLnQ324XAnICALxdbzNvunbtGQCt16ttntZ6syb0CgDQerG6f81irUvXAQDXi/v3LNaNlh9MgJgy0Qw36sCX" +
+    "9eon4P5p0WhXMipC2noEAUgDduu/XzVqQZ8A6H8H0IcBWNIDEtqkI4GX0DKiLUcUYG8SQ7kArLfR/gCqLWj8IOtR" +
+    "B3ZnAam/6WsJesCUMknWDFAKfs7gxq+2Ytp6xAHeBc3uQH0EQJo7kAL0A3BHD5hTZpr/LhDwV0xbz/AAc6GAh0QB" +
+    "pAOklJkXIgGPU9p6hAKeZAcsnqQGbBekq9Wi8VKod4Dt28X1GkGhgIwy6fIW0myBQBSbQsj2oTltPQwAig5oNF8H" +
+    "ugIUobiPfPo/4gHZ/EHcZ9awSDsAbMR96Ka/gjKQ0yZ9EbfVYDOnLocekOeFqM0e+C7rApBuRG23YWgAUwey72I2" +
+    "PN0us24A6aOlidhy9sLQgBwUDCEXkYBNf5uUpRYmQCloedulhjZZ0R2ACCYQtLnx9YLt/DMDivRug2CDjcZNQnYk" +
+    "PD8z1s8MKPLs5QVvN39zBqHLx02esdYBlszJ8783reS5yNmr4AAsl6QNOXeyrOCpAfwheRTg7IA/JY8CKMDgAXeS" +
+    "RwEUYPCAB8mjAAoweMCj5FEABRg84FnyKIAC8AL+lTzgP8mjAAoweMCL5FEABVAABVAArvwAppSjd8CyDeIAAAAA" +
+    "SUVORK5CYII=",
+  "/icon-512.png":
+    "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAMAAADDpiTIAAAAwFBMVEUjzWEixV4XZjgSMyQSMiMRMiMRMSMRMCMR" +
+    "MCIRMCEQMCIRLyIRLiERLSERLCEQLCAQKyAQKiAPKh8QKR8QKB8QJx8PJh4PJR4OJR4PJR0PJB0PIx0PIhwPIRwO" +
+    "IBwNIRYOHxsOHhsNHhsNHhgOHRoOHBoNGxkOGRkNGhkNGRkNGBgLGBINFxgNFhgMFhcMFRcLFRAMFBcLFBANExcM" +
+    "ExcMExYMEhYLEg8MERULERULEBULEQ8MDxQLDxQKDw4LDhSdg1KLAAAPIElEQVR42u3da3ubRhqA4QHW3m5sAhQk" +
+    "RSDFUoOsE6plp42zcVb+//9qB8lJ7NSJR4qAYeZ59kuvbK/I5b01jA5g4ZHVCQ4BAAgABAACAAGAAEAAIAAQAAgA" +
+    "BAACAAGAAEAAIAAQAAgAZAyAf5HVAQAABAACAAGAAEAAIAAQAAgABAACAAGATAZwSlYHAAAQAAgABAACAAGAAEAA" +
+    "IAAQAAgAZDiAf5PVid/I6gAAAAIAAYAAQAAgABAACAAEAAIAAYAMB3BGVgcAABAACAAEAAIAAYAAQAAgABAACABk" +
+    "OIBzsjoAAIAAQAAgABAACAAEAAIAAYAAQAAgwwH4ZHUAAAABgABAACAAEAAIAAQAAgABgABAACCTAbwmqwMAAAgA" +
+    "BAACAAGAAEAAIIsABGR1AAAAAYDsBRDaVRCW/9X+mbwqLn5UUP5B+f/If8GubAPgn/txEmf5aDw6+ZYXl3+QxEko" +
+    "GQDA2OGfhXGaD0883y1zHlf+gbeFkMTlWgAA05b+czn8SXT2MHghezx/8eUPJIPTYYnAB4BR00/ycvjbUTs/acug" +
+    "RDDKIjsMWADAD5I88V4e/iMFJQJ/mEV+AIDWP/n9QaecvuLwvyLYGUiMXwaE4eOPx+n+0/9mwBtngQ+A9o5/JJ/8" +
+    "B03/iwHXzTLfB4CV43/YD7ipyQSMBfAwfueXM5yAoQD88Ejj/0Igy84CALRm9feH4dHG/4XAJPIB0JKnf9I/6vgf" +
+    "toNeauI7xCIyrTBMz1xx5PnvCGRJYNzhMg6AHw2P/vT/QsA9T88BoPn8B72Kxr9bBKZhCACNl/9g5FY3/62AsBcA" +
+    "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",
+  "/apple-touch-icon.png":
+    "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAMAAAAKE/YAAAAAwFBMVEUjzGEixV4huFkTPigSMyQRMyMSMiMSMSMR" +
+    "MSMPMR4RMCIRLyIQLx8RLiIRLiEPLh8RLSIRLSERLCEQLCAQKyAQKiAQKR8QKB8QJx8QJx4PJh4PJR4PJR0PJB0P" +
+    "Ix0PIhwOIRwOIBwOHxsOHhsOHBoOGxoNGxkNGhkMGxMNGRkNGBgLGBINFxgNFhgMFhcMFRcLFREMFBcMFBQNExcM" +
+    "ExcMExYMEhYLEhAMERULERULEBULEBEMDxQLDxQKDw4LDROzd1WBAAAFhklEQVR42u3cf3eqNhgH8JDo1nnPtWMI" +
+    "iAjID2tBXO3pbnU7Hb7/d7WgvUdiW0pIUojL96/2mJ58DA9JNFowkDBAoRVaoRW6HfoXCaPQCn116F8lDLiRMAqt" +
+    "0HXokYRRaIWuQ3+TMAqt0FeH/i5h5ESPJYxCfxlalzAKrdBXh/5Dwij0ObpeLre/64LQBvfg2d8w7bk39xyr/EXn" +
+    "3gOY8I0xnnhhYA3QMYOJH/rmWOfcCV+0rruRgRCEUAM4Gv4BoVHoG3pv0bru++jk1V5T0jF8FnBlc0SPXUzWzuAK" +
+    "HCLH143+ofVJiOBb8U83RIHFbbCBySe6O0XaB+RX9rdA59QZJ7QeDGAN+ciGKNL7hNbL0tA+CdBQaPQHrUe1pXFm" +
+    "o9joCdrC46w1C0ARDzWwmGM0Np/Gmr1HdrQ5f+8eBMe8w0bBpA9o7435tICfFvM3c8jIMTtHGzECl7ME3nCM3SDw" +
+    "9HIbcvkojJiHGthsMX30lhzGvmPhO3TqRfEAXkws+GacMHbKjI7JocRLSBJg7+lRLPcSdNliZneLNgN0cfGdcGJV" +
+    "W1h4S00WEJ5BzG7R5EDjgnXegExrichGbqcjbZEVjc229U4r80KNIrahBlOWkBoAbdd6r5ltERcEwNhk6pYNPSXm" +
+    "6LJY329m+3gSOQfeeN2hbeI2rBvACXlJUGwxoR2GmAlRqyi0PmzqDWH16SUmS79MaCupVAeAgVXz/JZkU4cJPWOI" +
+    "E1YlaGl93NSuXhQAJ57D0C8L2pnbBDq2a9r61frQ0GLaFdofVSBwGNSOnludaFDUFXpa3f3jLYVb19iOiauS2P1A" +
+    "27XoKU+02z6zqDpNw1Ewq2vtkzftlKHjr0MHCi0h2msfNybQ42Be15pEr2YMHSu0Ql8d2m8f7wIdenWtyR1h6jJ0" +
+    "zIJmG+kO0N7MDcJsUEWbyyiuCfEqAD2GgTfzvhTtzcJ8ORvcECONPvnyEoH+jqwkj1uyW6HdYDMqDwyZUp6L5lGr" +
+    "KgEBfdzUKk/fABv6eKI7yL0WgBZoL2twKtQQrqHM/wr0PEOAk/lY3ZknHj1PET/yUb2ZC0dHBuSKxi9yl75gtPfE" +
+    "2wxgKhqdDDXewWs6pRosqOI9IMAdDTOfTkGJXiRQANqOKNEhTRbxBGr8g1YLKgYleoUEmPGsJxSd8i9phWZEg+Y7" +
+    "KoAeKNERTRZZQ/TpRF9r2Bg9LqgYQtCYPNwWxe622XawF2gAh1i83WL3vIm6D2h8DFSst8esi10DdS/Q6Ke5VM+h" +
+    "AHRMkzD/HA3g2VyqG/wFelpQMQSgUbGtpLjVJEDjit4S+bSqu0cDuN4R5qJz9KYf6IQmUZPXAA5RHrsm5bEPqRj8" +
+    "0dUZrxzoYYO/6B4NqyO9LqAM6IvFZdhkGReKjh8bbZjOM3URNFrG91HnaPwO3esEUqBmG6YeoDHj9jjWu3XDrWkv" +
+    "0NpvJ/Q91GREixnpO5rEfwlCx1SM/wE6+SEG/aLQPUWvaJI8C0InVAxB6FsJ0ac907rB68M+oeGu2O2KAgKJ0OWb" +
+    "TPf3txAIGumUJnf7pu+all+t1Zq2RYeEiiEKrWnNj3UFo1cbU8CZC17G7wSi0zTjf7qlQedhRYfOqHJ3EHEkt0/p" +
+    "FJTo1V7A4Sc6rISis9WLgLPxPBOM3iP+A30nGI2rmvPnPSBtcWB0TpuMa4EAuNlktIQW6PyF2+eB8LqZP1KbW6Dx" +
+    "XXP4+F81UJLRgX6cW6HzfPXyXH7jlzH4g3npIW1hbofO0/zw4iHGWPvDJm3VPdi0S5Y9HRjznKctOwd/tk6WMiVr" +
+    "3zMDurvIiX6QMAqt0FeHfpQwCv1l6B8SRqEVWqEVuiX6WcIotELXofcSRqEVug79t4QB/0gYhVboq0P/K2EUWqEV" +
+    "WqHb5T9McefReQvLhwAAAABJRU5ErkJggg==",
 };
 
 // ------------------------------------------------------------------ the page
@@ -207,17 +374,36 @@ const PAGE = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>0xCipherLink</title>
-<link rel="icon" href="data:,">
+<meta name="theme-color" content="#0b0e14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="CipherLink">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <main>
-  <header>
+  <header id="title">
     <h1>0x<span>CipherLink</span></h1>
     <p>Send files privately. They are locked in your browser and delete themselves.</p>
   </header>
 
+  <section id="login" class="card" hidden>
+    <h2><span class="badge">0x</span> CipherLink sign in</h2>
+    <p class="note">Sign in to send files.</p>
+    <form id="loginForm" novalidate>
+      <label>Email<input id="email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+      <label>Password<input id="pass" type="password" autocomplete="current-password"></label>
+      <button id="signInButton">Sign in</button>
+    </form>
+    <p id="loginStatus" role="alert"></p>
+    <p class="note small">Accounts are made by the person who runs this website. There is no sign-up and no password reset by e-mail: ask them.</p>
+  </section>
+
   <section id="send" class="card" hidden>
+    <p class="account">Signed in as <b id="signedIn"></b> <button id="signOut" type="button">Sign out</button></p>
     <input id="picker" type="file" multiple>
     <label id="drop" for="picker"><b>Choose files</b><small>or drop them here &middot; up to 100 MB</small></label>
     <ul id="chosen"></ul>
@@ -232,13 +418,12 @@ const PAGE = `<!doctype html>
       <label>Password (optional)<input id="password" type="password" autocomplete="new-password"></label>
     </div>
     <label class="check"><input id="once" type="checkbox" checked> Also delete after the first download</label>
-    <label>Upload code<input id="code" type="password" autocomplete="off"></label>
     <button id="sendButton">Lock and send</button>
     <p class="note small" id="mine"></p>
     <details>
       <summary>Delete a link you sent earlier</summary>
       <label>Paste the link<input id="oldLink" autocomplete="off"></label>
-      <button id="oldDelete" class="plain">Delete it (needs the upload code)</button>
+      <button id="oldDelete" class="plain">Delete it</button>
     </details>
   </section>
 
@@ -325,6 +510,16 @@ li button { width: auto; margin: 0; padding: .2rem .6rem; color: #eef1f7; backgr
 li a { color: var(--accent); font-weight: 600; }
 progress { width: 100%; margin-top: 1rem; accent-color: var(--accent); }
 #status { min-height: 1.5em; } #status.bad { color: #ff8b8b; }
+body.locked main { min-height: 100vh; max-width: 420px; display: flex; flex-direction: column;
+  justify-content: center; }
+.badge { display: inline-block; margin-right: .4rem; padding: 0 .45rem; border-radius: 7px;
+  font-size: .95rem; color: #05230f; background: var(--accent); }
+#login .note { margin: 0; } #login .note.small { margin-top: .6rem; }
+#loginStatus { margin: .6rem 0 0; color: #ff8b8b; font-size: .9rem; }
+#loginStatus:empty { display: none; }
+.account { margin: 0 0 .8rem; color: var(--muted); font-size: .9rem; text-align: right; }
+.account button { width: auto; margin: 0 0 0 .6rem; padding: .2rem .7rem; font-size: .85rem;
+  color: #eef1f7; background: #232a3a; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 `;
 
@@ -532,7 +727,9 @@ async function upload(path, headers, body, onSent) {
     if (status && (status < 500 || status === 503 || status === 507 || attempt >= 4)) {
       let message = "The server refused the request (" + status + ").";
       try { message = JSON.parse(request.responseText).error || message; } catch (error) {}
-      throw new Error(message);
+      const no = new Error(message);
+      no.status = status;
+      throw no;
     }
     onSent(0);
     await wait(attempt * 1500);
@@ -543,6 +740,71 @@ function timeLeft(seconds) {
   if (seconds < 60) return Math.max(1, Math.round(seconds)) + " sec left";
   return Math.round(seconds / 60) + " min left";
 }
+
+// ---------------------------------------------------------------- signing in
+// Kept only while this tab is open. The server checks it again on every upload.
+
+const LOGIN = "cipherlink-login";
+let credential = "";
+
+function remember(value) {
+  credential = value;
+  try {
+    if (value) sessionStorage.setItem(LOGIN, value); else sessionStorage.removeItem(LOGIN);
+  } catch (error) {}
+}
+
+function showLogin(message) {
+  remember("");
+  document.body.className = "locked";
+  for (const id of ["title", "send", "done"]) $(id).hidden = true;
+  $("login").hidden = false;
+  $("loginStatus").textContent = message || "";
+  say("");
+}
+
+function showSend() {
+  document.body.className = "";
+  $("login").hidden = true;
+  $("title").hidden = false;
+  $("send").hidden = false;
+  $("signedIn").textContent = credential.slice(0, credential.indexOf(":"));
+}
+
+async function signIn(event) {
+  event.preventDefault();
+  const email = $("email").value.trim(), pass = $("pass").value;
+  if (!email || !pass) return void ($("loginStatus").textContent = "Type your email and password.");
+  if (!/^[^\s:@]+@[^\s:@]+$/.test(email))
+    return void ($("loginStatus").textContent = "Type your full email address.");
+  $("signInButton").disabled = true;
+  $("loginStatus").textContent = "";
+  try {
+    await call("POST", "/api/signin", auth(email + ":" + pass));
+    remember(email + ":" + pass);
+    $("pass").value = "";
+    showSend();
+  } catch (error) {
+    $("loginStatus").textContent = error.status === 403 ? "Wrong email or password."
+      : error.status === 429 ? "Too many wrong tries. Wait 15 minutes and try again."
+      : error.message;
+  } finally {
+    $("signInButton").disabled = false;
+  }
+}
+
+function signOut() {
+  if (busy) return;
+  chosen = [];
+  sent = null;
+  for (const id of ["link", "oldLink", "password"]) $(id).value = "";
+  showChosen();
+  showLogin();
+}
+
+// An account that was removed or changed goes back to the sign-in screen.
+const refused = error => error.status === 403
+  && (showLogin("Your sign-in no longer works. Sign in again."), true);
 
 // ---------------------------------------------------------------- sending
 
@@ -580,12 +842,12 @@ function add(files) {
 }
 
 async function send() {
-  const code = $("code").value.trim(), password = $("password").value, once = $("once").checked;
+  const code = credential, password = $("password").value, once = $("once").checked;
   if (!chosen.length) return say("Choose a file first.", true);
   if (chosen.length > MAX_FILES) return say("Send at most " + MAX_FILES + " files at once.", true);
   if (total(chosen) > MAX_BYTES)
     return say("Too big: " + size(total(chosen)) + ". The limit is " + size(MAX_BYTES) + ".", true);
-  if (!code) return say("Type the upload code.", true);
+  if (!code) return showLogin();
 
   busy = true;
   $("sendButton").disabled = true;
@@ -650,6 +912,7 @@ async function send() {
     say("Sent.");
   } catch (error) {
     if (started) call("DELETE", "/api/t/" + id, auth(code)).catch(() => {});
+    if (refused(error)) return;
     const unreadable = error.name === "NotReadableError" || error.name === "NotFoundError";
     say(unreadable ? "Could not read a file. Choose it again." : error.message, true);
   } finally {
@@ -667,22 +930,22 @@ async function removeSent() {
     say("Deleted. It can take a minute to disappear everywhere.");
   } catch (error) {
     $("remove").disabled = false;
-    say(error.message, true);
+    if (!refused(error)) say(error.message, true);
   }
 }
 
 async function removeOld() {
   const found = $("oldLink").value.trim().match(/#([A-Za-z0-9_-]{22})\./);
-  const code = $("code").value.trim();
+  const code = credential;
   if (!found) return say("Paste the whole link first.", true);
-  if (!code) return say("Type the upload code first.", true);
+  if (!code) return showLogin();
   $("oldDelete").disabled = true;
   try {
     await call("DELETE", "/api/t/" + found[1], auth(code));
     $("oldLink").value = "";
     say("Deleted. It can take a minute to disappear everywhere.");
   } catch (error) {
-    say(error.message, true);
+    if (!refused(error)) say(error.message, true);
   } finally {
     $("oldDelete").disabled = false;
   }
@@ -836,6 +1099,8 @@ $("drop").ondrop = event => {
   add(event.dataTransfer.files);
 };
 $("sendButton").onclick = send;
+$("loginForm").onsubmit = signIn;
+$("signOut").onclick = signOut;
 $("remove").onclick = removeSent;
 $("oldDelete").onclick = removeOld;
 $("again").onclick = () => { $("done").hidden = true; $("send").hidden = false; say(""); };
@@ -859,7 +1124,8 @@ document.addEventListener("pointermove", event => {
 });
 
 if (!location.hash) {
-  $("send").hidden = false;
+  try { credential = sessionStorage.getItem(LOGIN) || ""; } catch (error) {}
+  if (credential) showSend(); else showLogin();
   senderKeys().then(me => {
     $("mine").textContent = "Your sender code: " + me.code
       + (me.kept ? "" : " (this browser cannot keep it, so it will change)");
