@@ -157,7 +157,7 @@ def main():
         trust = identity.TrustStore()
         if args.command == "send":
             def check_device(peer):
-                before = trust.last_at(args.host)
+                before = trust.last_at(args.host, peer["key"])
                 if before in (None, peer["fingerprint"]):
                     return True
                 print("WARNING: %s is not the same device as last time (then %s, now %s)."

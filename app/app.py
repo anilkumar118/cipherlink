@@ -710,7 +710,7 @@ class App:
         enable(self.cancel_button, True)
 
         def check_device(peer):
-            before = self.trust.last_at(host)
+            before = self.trust.last_at(host, peer["key"])
             if before in (None, peer["fingerprint"]):
                 return True
             message = ("The computer at %s is not the same device as last time.\n\n"
@@ -1373,7 +1373,8 @@ class App:
         label(line, self.identity.fingerprint, 22, "bold", ACCENT).pack(side="left")
         button(line, "Copy", lambda: self._copy(self.identity.fingerprint), width=60).pack(
             side="right")
-        label(body, "The other side sees this code. Compare it the first time.", 11,
+        label(body, "The other side sees this code. Compare it the first time."
+              "\nSigned with Ed25519 and ML-DSA.", 11,
               color=MUTED, wraplength=320, justify="left").pack(anchor="w", pady=(8, 0))
 
         outer, body = card(page, "Privacy")

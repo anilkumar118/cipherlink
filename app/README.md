@@ -95,7 +95,9 @@ Command line:
 ## Security features
 
 - **Quantum computers:** the direct transfer adds ML-KEM-768 to X25519, so a transfer that
-  somebody records today should stay private even if quantum computers break X25519.
+  somebody records today should stay private even if quantum computers break X25519. Each
+  computer also signs with ML-DSA-65 as well as Ed25519, and both signatures must check out.
+  The password exchange (SPAKE2) is not quantum-safe.
 - **Files from outside (Windows):** received, downloaded and unlocked files are marked as the
   browser marks downloads. Windows warns before running a program, and Office opens documents
   in Protected View. To trust one file: right-click, Properties, Unblock.
@@ -106,8 +108,9 @@ Command line:
 - **Password guessing:** the password is used in SPAKE2, a password-authenticated key
   exchange. A recording, or a fake receiver, cannot be used to test guesses later; a pretender
   gets one guess per connection. Five wrong passwords block that address for 5 minutes.
-- **Which device:** each computer has its own Ed25519 key, shown as a code such as
-  `AB12-CD34-EF56`. The accept window shows the sender's code and whether you know it.
+- **Which device:** each computer has its own Ed25519 and ML-DSA-65 keys, shown as one code
+  such as `AB12-CD34-EF56`. The code changed once when ML-DSA was added; devices you had
+  already met are still recognised the next time. The accept window shows the sender's code and whether you know it.
   Compare the code by voice or in person the first time.
 - **Signed receipts:** the sender signs the hash of every file. Check a receipt on the
   Security page to see the signature and whether the saved files have changed since.
@@ -120,7 +123,7 @@ Command line:
 
 ## Features
 
-- AES-256-GCM with PBKDF2-HMAC-SHA256 (600,000 iterations), X25519 and ML-KEM-768 key exchange
+- AES-256-GCM with PBKDF2-HMAC-SHA256 (600,000 iterations), X25519 and ML-KEM-768 key exchange, Ed25519 and ML-DSA-65 signatures
 - Tampered, reordered or cut-off data is rejected; a failed transfer adds no files
 - An interrupted transfer continues where it stopped when you send the same files again
 - Text-like files are compressed while sending; photos, videos and zip files are sent as they are
@@ -136,7 +139,8 @@ Command line:
 - A device code identifies a computer, not a person. Someone using your computer, or a harmful
   program running as you, can send as you. Outside Windows, so can anyone with a copy of
   `~/.0xcipherlink`.
-- ML-KEM protects recorded transfers. The device signatures are not quantum-safe.
+- ML-KEM and ML-DSA cover the key exchange and device signatures of direct transfers. SPAKE2,
+  the website and links use methods that a large quantum computer could break.
 - The warning mark needs a normal Windows (NTFS) drive; FAT32 USB sticks cannot hold it.
 - IP addresses, timing and the approximate (compressed) size are visible on the network.
 - The website sees when a link is used and roughly how big it is.

@@ -390,6 +390,9 @@ class _Server(ThreadingHTTPServer):
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # A reply is written in two parts (headers, then body). Without this the second part waits
+    # for the other side to acknowledge the first, about 40 ms on every uploaded piece.
+    disable_nagle_algorithm = True
     server_version = "0xCipherLink"
     sys_version = ""
 

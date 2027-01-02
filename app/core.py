@@ -11,8 +11,9 @@ Protocol, in short:
   3. Session keys come from the X25519 secret, the ML-KEM secret AND the SPAKE2 key.
   4. Everything after that is AES-256-GCM with a counter nonce, so data cannot be
      changed, reordered, replayed or cut off without being noticed.
-  5. Each side signs the session with its device key, and the sender signs the file
-     hashes, so the receiver knows which device sent what and can keep a receipt.
+  5. Each side signs the session with its device keys (Ed25519 and ML-DSA-65, both must
+     check out), and the sender signs the file hashes, so the receiver knows which device
+     sent what and can keep a receipt.
 """
 import hashlib
 import json
@@ -43,7 +44,7 @@ import identity as devices
 import vault
 import winsafe
 
-MAGIC = b"0XCL\x04"
+MAGIC = b"0XCL\x05"
 KEM_PUBLIC_SIZE = 1184   # ML-KEM-768 public key
 KEM_SEALED_SIZE = 1088   # the secret locked to it
 DEFAULT_PORT = 12345
@@ -207,7 +208,7 @@ def _session_keys(private_key, peer_public, kem_secret, password_secret, transcr
         raise TransferError("The other side sent an invalid key")
     keys = HKDF(algorithm=hashes.SHA256(), length=96,
                 salt=hashlib.sha256(transcript).digest(),
-                info=b"0xCipherLink v4").derive(shared + kem_secret + password_secret)
+                info=b"0xCipherLink v5").derive(shared + kem_secret + password_secret)
     return keys[:32], keys[32:64], keys[64:]
 
 
@@ -227,7 +228,8 @@ def _check_introduction(payload, role, binding):
     try:
         info = json.loads(payload.decode("utf-8"))
         name, key = str(info["name"]), info["key"]
-        if not devices.verify(key, info["signature"], role + binding):
+        if not devices.is_full_key(key) or \
+                not devices.verify(key, info["signature"], role + binding):
             raise AuthError("The other device could not prove its identity")
         name = "".join(c for c in name if c.isprintable())[:64] or "unnamed"
         return {"name": name, "key": key, "fingerprint": devices.fingerprint(key)}

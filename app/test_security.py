@@ -1,4 +1,4 @@
-"""Tests for ML-KEM, the "came from outside" mark, sealed keys and hidden file sizes.
+"""Tests for ML-KEM, ML-DSA, the "came from outside" mark, sealed keys and hidden file sizes.
 
 Run with:  python -m unittest -v test_security
 """
@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
 import core
 import identity
@@ -44,7 +46,7 @@ class QuantumTests(Helpers):
         note = self.make("note.txt", b"data")
         proxy = Proxy(self.listen())
         self.send(proxy.port, [note])
-        self.assertEqual(proxy.captured[:5], b"0XCL\x04")
+        self.assertEqual(proxy.captured[:5], b"0XCL\x05")
         self.assertGreater(len(proxy.captured), 5 + 32 + core.KEM_PUBLIC_SIZE)
         self.assertEqual(self.saved(), ["note.txt"])
 
@@ -57,7 +59,7 @@ class QuantumTests(Helpers):
 
     def test_older_sender_is_told_to_update(self):
         with socket.create_connection(("127.0.0.1", self.listen())) as sock:
-            sock.sendall(b"0XCL\x03" + bytes(32))
+            sock.sendall(b"0XCL\x04" + bytes(32))
             self.wait_for("failed")
         message = [info for kind, info in self.events if kind == "failed"][0]["message"]
         self.assertIn("different version", message)
@@ -87,6 +89,68 @@ class MarkTests(Helpers):
         self.assertEqual(Path(opened + ":Zone.Identifier").read_text(), MARK)
 
 
+class SignatureTests(Helpers):
+    """Every device signature has an Ed25519 part and an ML-DSA part, and both must be right."""
+
+    def test_signature_needs_both_parts(self):
+        data = b"what was signed"
+        signature = bytearray.fromhex(self.me.sign(data))
+        self.assertTrue(identity.verify(self.me.public, signature.hex(), data))
+        self.assertFalse(identity.verify(self.me.public, signature.hex(), data + b"!"))
+        for position in (10, identity.OLD_SIGNATURE_SIZE + 10):  # one byte in each part
+            broken = bytearray(signature)
+            broken[position] ^= 1
+            self.assertFalse(identity.verify(self.me.public, broken.hex(), data), position)
+        first_part_only = signature[:identity.OLD_SIGNATURE_SIZE].hex()
+        self.assertFalse(identity.verify(self.me.public, first_part_only, data))
+
+    def test_sender_without_an_ml_dsa_signature_is_refused(self):
+        note = self.make("note.txt", b"data")
+        old = Ed25519PrivateKey.generate()
+        sender = identity.Identity(old, name="old-style")
+        sender.public = sender.public[:2 * identity.OLD_KEY_SIZE]
+        sender.sign = lambda data: old.sign(data).hex()  # a perfectly good Ed25519 signature
+        with self.assertRaises(core.TransferError):
+            self.send(self.listen(), [note], identity=sender)
+        self.assertEqual(self.saved(), [])
+
+    def test_wrong_ml_dsa_signature_is_refused(self):
+        note = self.make("note.txt", b"data")
+        sender = identity.Identity(name="forger")
+        real = sender.sign
+        sender.sign = lambda data: (real(data)[:2 * identity.OLD_SIGNATURE_SIZE]
+                                    + MLDSA65PrivateKey.generate().sign(data).hex())
+        with self.assertRaises(core.TransferError):
+            self.send(self.listen(), [note], identity=sender)
+        self.assertEqual(self.saved(), [])
+
+    def test_device_met_before_the_upgrade_is_still_known(self):
+        trust = identity.TrustStore(self.root / "trust")
+        old = self.me.public[:2 * identity.OLD_KEY_SIZE]
+        trust.remember(old, "laptop", "10.0.0.5")            # as an older version stored it
+        self.assertEqual(trust.status(self.me.public, "laptop"), "known")
+        self.assertFalse(trust.address_changed("10.0.0.5", self.me.public))
+        self.assertEqual(trust.last_at("10.0.0.5", self.me.public), self.me.fingerprint)
+        trust.remember(self.me.public, "laptop", "10.0.0.5")
+        self.assertEqual(len(trust.devices()), 1)            # replaced, not added
+        # from now on both keys must be the same
+        other = identity.Identity(self.me._key, name="laptop")  # same Ed25519, new ML-DSA
+        self.assertEqual(trust.status(other.public, "laptop"), "changed")
+        self.assertTrue(trust.address_changed("10.0.0.5", other.public))
+        self.assertNotEqual(trust.last_at("10.0.0.5", other.public), other.fingerprint)
+
+    def test_ml_dsa_key_is_kept_and_old_receipts_still_check(self):
+        folder = self.root / "keys"
+        with mock.patch.object(winsafe, "WINDOWS", False):
+            first = identity.Identity.load(folder)
+            self.assertEqual(identity.Identity.load(folder).public, first.public)
+        self.assertEqual((folder / "identity-mldsa.key").stat().st_size, 32)
+        self.assertTrue(identity.is_full_key(first.public))
+        old = Ed25519PrivateKey.generate()
+        public = identity.Identity(old).public[:2 * identity.OLD_KEY_SIZE]
+        self.assertTrue(identity.verify(public, old.sign(b"receipt").hex(), b"receipt"))
+
+
 class SealedKeyTests(Helpers):
     def setUp(self):
         super().setUp()
@@ -113,6 +177,8 @@ class SealedKeyTests(Helpers):
         after = identity.Identity.load(self.folder)
         self.assertEqual(after.public, before.public)
         self.assertFalse(self.plain.exists())
+        self.assertFalse((self.folder / "identity-mldsa.key").exists())  # sealed as well
+        self.assertTrue((self.folder / "identity-mldsa.dpapi").exists())
         self.assertNotIn(readable, self.sealed.read_bytes())
         self.assertEqual(identity.Identity.load(self.folder).public, before.public)
 
