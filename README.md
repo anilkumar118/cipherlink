@@ -33,9 +33,6 @@ Encrypted file sharing, as a Windows desktop app and a small website you host yo
 No security expert has reviewed this project. Read "What is still not protected" in
 [app/README.md](app/README.md) before you trust it with anything important.
 
-## Credit
-
-Inspired by 0xCipherLink by 0x4m4.
 
 ## Licence
 
